@@ -35,7 +35,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * The relay's one embedded Jetty instance. It binds {@code 127.0.0.1} only: the public side is a reverse proxy
  * (Cloudflare Tunnel, Caddy) on the same machine. It answers {@code GET /health} and {@code POST /relay/register},
- * and upgrades the PC and phone sockets ({@link Pairings}); {@code /p/*} is the Pilot web app ({@link WebApp}). A daily task deletes the PCs unseen for 90 days.
+ * and upgrades the PC and phone sockets ({@link Pairings}); {@code /p/*} is the Pilot web app ({@link WebApp}).
+ * A daily task deletes the PCs unseen for 90 days.
  */
 public final class RelayServer implements AutoCloseable {
 
@@ -106,7 +107,13 @@ public final class RelayServer implements AutoCloseable {
     public synchronized void start() throws Exception {
         if (server != null) return;
         WebApp web = new WebApp(config.webDir());
-        if (!web.enabled()) log("web-disabled", Map.of("reason", "RELAY_WEB_DIR is not set"));
+        if (!web.enabled()) {
+            log("web-disabled", Map.of("reason", "RELAY_WEB_DIR is not set"));
+        } else if (!web.hasIndex()) {
+            log("web-empty", Map.of("reason", "index.html missing in RELAY_WEB_DIR"));
+        } else {
+            log("web-enabled", Map.of());
+        }
         Server built = new Server();
         ServerConnector bound = new ServerConnector(built);
         bound.setHost(HOST);

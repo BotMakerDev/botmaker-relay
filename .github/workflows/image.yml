@@ -10,7 +10,20 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      # Testcontainers needs Docker, which ubuntu-latest has.
+      - run: mvn -B verify
+
   image:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,3 +49,5 @@ jobs:
           platforms: linux/arm64,linux/amd64
           push: true
           tags: ghcr.io/botmakerdev/botmaker-relay:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

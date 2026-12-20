@@ -13,7 +13,9 @@
 # The Pilot web build. This default is an empty stage; --build-context pilotweb=<dir> replaces it with the directory.
 FROM scratch AS pilotweb
 
-FROM maven:3-eclipse-temurin-25 AS build
+# The build runs on the machine's own platform even for an arm64 image: the jar is the same, and Maven never runs
+# under QEMU.
+FROM --platform=$BUILDPLATFORM maven:3-eclipse-temurin-25 AS build
 WORKDIR /src
 # Dependencies first: this layer is rebuilt only when the pom changes.
 COPY pom.xml .

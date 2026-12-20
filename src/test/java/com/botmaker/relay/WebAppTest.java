@@ -249,6 +249,57 @@ class WebAppTest {
     }
 
     @Test
+    void noDotfilesAreServed() throws Exception {
+        Files.writeString(web.resolve("assets/.hidden"), SECRET);
+        Files.createDirectories(web.resolve("assets/.git"));
+        Files.writeString(web.resolve("assets/.git/config"), SECRET);
+        Files.createDirectories(web.resolve("assets/sub/.cache"));
+        Files.writeString(web.resolve("assets/sub/.cache/x.js"), SECRET);
+        Files.writeString(web.resolve("assets/sub/.dot.js"), SECRET);
+        for (String path : List.of("/p/assets/.hidden", "/p/assets/.git/config", "/p/assets/sub/.cache/x.js",
+                "/p/assets/sub/.dot.js", "/p/assets/.", "/p/assets/..")) {
+            HttpResponse<String> response = send("GET", path);
+            assertEquals(404, response.statusCode(), path);
+            assertFalse(response.body().contains(SECRET), path);
+        }
+        assertEquals(200, send("GET", "/p/assets/app.js").statusCode());
+    }
+
+    /** Starts and stops a relay on {@code webDir} with stdout captured, and returns what it logged. */
+    private static String captureLog(Path webDir) throws Exception {
+        java.io.PrintStream original = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        System.setOut(new java.io.PrintStream(captured, true, StandardCharsets.UTF_8));
+        try {
+            start(webDir).close();
+        } finally {
+            System.setOut(original);
+        }
+        return captured.toString(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void logsWhetherTheWebAppIsServed() throws Exception {
+        server.close();
+        server = null;
+        String enabled = captureLog(web);
+        assertTrue(enabled.contains("\"event\":\"web-enabled\""), enabled);
+        assertFalse(enabled.contains("web-empty"), enabled);
+
+        Path empty = Files.createDirectories(temp.resolve("empty"));
+        String noIndex = captureLog(empty);
+        assertEquals(1, noIndex.split("\"event\":\"web-empty\"", -1).length - 1, noIndex);
+        assertTrue(noIndex.contains("\"reason\":\"index.html missing in RELAY_WEB_DIR\""), noIndex);
+        assertFalse(noIndex.contains("web-enabled"), noIndex);
+
+        Files.createDirectories(empty.resolve("index.html"));
+        assertTrue(captureLog(empty).contains("web-empty"), "a directory is not an index");
+
+        String off = captureLog(null);
+        assertTrue(off.contains("\"event\":\"web-disabled\""), off);
+    }
+
+    @Test
     void configReadsWebDirFromEnv() {
         Map<String, String> env = Map.of("RELAY_DB_URL", "u", "RELAY_DB_USER", "v", "RELAY_DB_PASSWORD_FILE", "/p");
         assertEquals(null, RelayConfig.fromEnv(env).webDir());

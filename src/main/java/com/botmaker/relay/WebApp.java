@@ -79,6 +79,11 @@ final class WebApp {
         return root != null;
     }
 
+    /** True when the directory holds a regular {@code index.html} that stays inside it. */
+    boolean hasIndex() {
+        return root != null && inside("index.html") != null;
+    }
+
     /** True for the paths this class owns: {@code /p} and everything under {@code /p/}. */
     static boolean owns(String path) {
         return "/p".equals(path) || path.startsWith(PAGE);
@@ -143,11 +148,11 @@ final class WebApp {
         response.write(true, head || content.length == 0 ? EMPTY.duplicate() : ByteBuffer.wrap(content), callback);
     }
 
-    /** A relative path with no empty, {@code .} or {@code ..} segment and no backslash or NUL. */
+    /** A relative path with no empty segment, no segment starting with a dot, and no backslash or NUL. */
     private static boolean safe(String relative) {
         if (relative.isEmpty() || relative.indexOf('\\') >= 0 || relative.indexOf('\0') >= 0) return false;
         for (String segment : relative.split("/", -1)) {
-            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) return false;
+            if (segment.isEmpty() || segment.startsWith(".")) return false;
         }
         return true;
     }
