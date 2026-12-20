@@ -66,15 +66,25 @@ class PostgresStoreTest {
     }
 
     @Test
-    void aTokenMovesToTheLastPcThatRegisteredIt() {
+    void tokenSharedByTwoPcs() {
         String a = Ids.pcId();
         String b = Ids.pcId();
         store.addPc(a, Ids.hash("a"));
         store.addPc(b, Ids.hash("b"));
         store.addPushTarget(a, "shared");
         store.addPushTarget(b, "shared");
-        assertEquals(List.of(), store.pushTargets(a));
+        store.addPushTarget(b, "shared");                // the same pair again changes nothing
+        assertEquals(List.of("shared"), store.pushTargets(a));
         assertEquals(List.of("shared"), store.pushTargets(b));
+
+        store.removePushTargets(a);
+        assertEquals(List.of(), store.pushTargets(a));
+        assertEquals(List.of("shared"), store.pushTargets(b), "forgetting one PC's tokens leaves the other's");
+
+        store.addPushTarget(a, "shared");
+        store.removePushTarget("shared");                // FCM says it is gone: gone for every PC
+        assertEquals(List.of(), store.pushTargets(a));
+        assertEquals(List.of(), store.pushTargets(b));
     }
 
     @Test

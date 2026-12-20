@@ -221,6 +221,18 @@ final class Pairings implements AutoCloseable {
         waker.wake(link.pcId);
     }
 
+    /** The PC reset its token: forget every push registration it has. */
+    void forgetPush(PcLink link) {
+        try {
+            synchronized (pushLock) {
+                store.removePushTargets(link.pcId);
+            }
+            RelayServer.log("push-forgotten", Map.of("pcId", link.pcId));
+        } catch (RuntimeException e) {
+            RelayServer.log("push-forget-failed", Map.of("pcId", link.pcId, "error", e.getClass().getSimpleName()));
+        }
+    }
+
     /**
      * A paired phone offers its FCM token. Ignored when blank or over {@value #MAX_PUSH_TOKEN} characters, when the PC
      * already has {@value #MAX_PUSH_TARGETS} tokens, and when the token is already there.

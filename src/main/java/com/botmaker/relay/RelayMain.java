@@ -12,6 +12,7 @@ import com.botmaker.relay.store.StoreException;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 /** Starts the relay from its environment and runs until the process is stopped. */
@@ -50,6 +51,7 @@ public final class RelayMain {
         PushSender push;
         if (config.fcmKeyFile() == null) {
             push = new NoPush();
+            RelayServer.log("push-disabled", Map.of("reason", "RELAY_FCM_KEY_FILE is not set"));
         } else {
             try {
                 // Read here, so a wrong key stops the start; the key itself is never logged or printed.

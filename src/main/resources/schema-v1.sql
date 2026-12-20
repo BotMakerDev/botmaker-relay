@@ -11,13 +11,16 @@ create table if not exists pilot.pcs (
     last_seen   timestamptz not null default now()
 );
 
--- One row per phone that asked for a push. Goes with its PC.
+-- One row per (PC, phone token) that asked for a push. A phone paired to two PCs has a row for each. Goes with its PC.
 create table if not exists pilot.push_targets (
-    fcm_token text primary key,
     pc_id     text        not null references pilot.pcs (pc_id) on delete cascade,
+    fcm_token text        not null,
     created   timestamptz not null default now(),
-    last_seen timestamptz not null default now()
+    last_seen timestamptz not null default now(),
+    primary key (pc_id, fcm_token)
 );
 
-create index if not exists push_targets_pc_id on pilot.push_targets (pc_id);
+-- removePushTarget(token) deletes the token for every PC.
+create index if not exists push_targets_fcm_token on pilot.push_targets (fcm_token);
+
 create index if not exists pcs_last_seen on pilot.pcs (last_seen);

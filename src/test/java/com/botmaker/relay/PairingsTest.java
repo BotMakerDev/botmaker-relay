@@ -553,6 +553,35 @@ class PairingsTest {
     }
 
     @Test
+    void forgetPushClearsTargets() throws Exception {
+        String other = Ids.pcId();
+        store.addPc(other, Ids.hash(Ids.secret()));
+        store.addPushTarget(pcId, "tok-a");
+        store.addPushTarget(pcId, "tok-b");
+        store.addPushTarget(other, "tok-a");
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        control.text(FORGET_PUSH);
+        // Sentinel: the control socket handles its messages in order, so once paired is answered, forget-push was done.
+        control.text(new RelayMessage.Paired(connId).json());
+        assertEquals(PAIRED, phone.nextText());
+        assertEquals(List.of(), store.pushTargets(pcId));
+        assertEquals(List.of("tok-a"), store.pushTargets(other), "another PC's registrations stay");
+    }
+
+    @Test
+    void phoneCannotForgetPush() throws Exception {
+        store.addPushTarget(pcId, "tok-a");
+        Pair paired = pairedPhone();
+        paired.phone.text(FORGET_PUSH);
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        assertEquals(List.of("tok-a"), store.pushTargets(pcId));
+        assertEquals(0, paired.data.got.size(), "not forwarded either");
+    }
+
+    @Test
     void phoneCannotWake() throws Exception {
         store.addPushTarget(pcId, "tok-a");
         Pair paired = pairedPhone();
@@ -565,6 +594,7 @@ class PairingsTest {
     // --- helpers ---
 
     private static final String WAKE = "{\"type\":\"wake\",\"v\":1}";
+    private static final String FORGET_PUSH = "{\"type\":\"forget-push\",\"v\":1}";
 
     private record Pair(Peer control, Peer phone, Peer data) {
     }

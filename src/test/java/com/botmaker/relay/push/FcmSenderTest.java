@@ -188,6 +188,62 @@ class FcmSenderTest {
     }
 
     @Test
+    void bareNotFoundIsNotGone() {
+        // A wrong base URL or a proxy answers 404 too: that says nothing about the token.
+        fcmStatus.set(404);
+        fcmBody.set("");
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set("<html>404 Not Found</html>");
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set("{\"message\":\"no such route\"}");
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set("{\"error\":{\"code\":404,\"status\":\"SOMETHING_ELSE\"}}");
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set("{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}");
+        assertEquals(Result.GONE, sender.send("t"));
+    }
+
+    @Test
+    void unregisteredIsGoneWhateverTheStatus() {
+        fcmStatus.set(404);
+        fcmBody.set(errorWith("NOT_FOUND", "UNREGISTERED", ""));
+        assertEquals(Result.GONE, sender.send("t"));
+        fcmStatus.set(410);
+        assertEquals(Result.GONE, sender.send("t"));
+    }
+
+    @Test
+    void invalidArgumentIsGoneOnlyWhenItPointsAtTheToken() {
+        fcmStatus.set(400);
+        String badToken = """
+                {"@type":"type.googleapis.com/google.rpc.BadRequest",
+                 "fieldViolations":[{"field":"message.token","description":"Invalid registration token"}]}""";
+        fcmBody.set(errorWith("INVALID_ARGUMENT", "INVALID_ARGUMENT", badToken));
+        assertEquals(Result.GONE, sender.send("t"), "a field violation on message.token");
+
+        fcmBody.set("{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\","
+                + "\"message\":\"Invalid value at 'message.token' (TYPE_STRING)\","
+                + "\"details\":[{\"errorCode\":\"INVALID_ARGUMENT\"}]}}");
+        assertEquals(Result.GONE, sender.send("t"), "a message naming message.token");
+
+        String otherField = """
+                {"@type":"type.googleapis.com/google.rpc.BadRequest",
+                 "fieldViolations":[{"field":"message.android.priority","description":"bad"}]}""";
+        fcmBody.set(errorWith("INVALID_ARGUMENT", "INVALID_ARGUMENT", otherField));
+        assertEquals(Result.FAILED, sender.send("t"), "a field violation elsewhere");
+
+        fcmBody.set(errorWith("INVALID_ARGUMENT", "INVALID_ARGUMENT", ""));
+        assertEquals(Result.FAILED, sender.send("t"), "no pointer at all");
+
+        fcmBody.set(errorWith("INVALID_ARGUMENT", "OTHER", badToken));
+        assertEquals(Result.FAILED, sender.send("t"), "not an INVALID_ARGUMENT error code");
+
+        fcmStatus.set(403);
+        fcmBody.set(errorWith("INVALID_ARGUMENT", "INVALID_ARGUMENT", badToken));
+        assertEquals(Result.FAILED, sender.send("t"), "only a 400");
+    }
+
+    @Test
     void unauthorizedDropsTheCachedAccessToken() {
         sender.send("t");
         fcmStatus.set(401);
@@ -223,6 +279,13 @@ class FcmSenderTest {
     }
 
     // --- helpers ---
+
+    /** An FCM error body: {@code status}, an FcmError detail with {@code errorCode}, and one more detail verbatim. */
+    private static String errorWith(String status, String errorCode, String otherDetail) {
+        String details = "{\"@type\":\"type.googleapis.com/google.firebase.fcm.v1.FcmError\",\"errorCode\":\""
+                + errorCode + "\"}" + (otherDetail.isEmpty() ? "" : "," + otherDetail);
+        return "{\"error\":{\"code\":400,\"status\":\"" + status + "\",\"details\":[" + details + "]}}";
+    }
 
     private static KeyPair generate() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");

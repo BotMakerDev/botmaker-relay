@@ -7,8 +7,11 @@ import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** A {@link Store} in memory, for tests. It reads "now" from the clock it is given, so a test moves time by hand. */
@@ -19,7 +22,8 @@ public final class MemoryStore implements Store {
 
     private final Clock clock;
     private final Map<String, Pc> pcs = new ConcurrentHashMap<>();
-    private final Map<String, String> tokenToPc = new ConcurrentHashMap<>();
+    // Guarded by this. A token may be in several PCs' sets.
+    private final Map<String, Set<String>> pcToTokens = new HashMap<>();
 
     public MemoryStore(Clock clock) {
         this.clock = clock;
@@ -45,26 +49,22 @@ public final class MemoryStore implements Store {
     @Override
     public synchronized void addPushTarget(String pcId, String fcmToken) {
         if (!pcs.containsKey(pcId)) throw new StoreException("Unknown PC", null);
-        tokenToPc.put(fcmToken, pcId);
+        pcToTokens.computeIfAbsent(pcId, id -> new LinkedHashSet<>()).add(fcmToken);
     }
 
     @Override
-    public List<String> pushTargets(String pcId) {
-        List<String> tokens = new ArrayList<>();
-        tokenToPc.forEach((token, pc) -> {
-            if (pc.equals(pcId)) tokens.add(token);
-        });
-        return tokens;
+    public synchronized List<String> pushTargets(String pcId) {
+        return new ArrayList<>(pcToTokens.getOrDefault(pcId, Set.of()));
     }
 
     @Override
-    public void removePushTarget(String fcmToken) {
-        tokenToPc.remove(fcmToken);
+    public synchronized void removePushTarget(String fcmToken) {
+        pcToTokens.values().forEach(tokens -> tokens.remove(fcmToken));
     }
 
     @Override
-    public void removePushTargets(String pcId) {
-        tokenToPc.values().removeIf(pcId::equals);
+    public synchronized void removePushTargets(String pcId) {
+        pcToTokens.remove(pcId);
     }
 
     @Override
@@ -75,7 +75,7 @@ public final class MemoryStore implements Store {
                 .toList();
         gone.forEach(id -> {
             pcs.remove(id);
-            removePushTargets(id);
+            pcToTokens.remove(id);
         });
         return gone.size();
     }

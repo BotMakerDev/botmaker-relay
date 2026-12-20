@@ -116,12 +116,19 @@ class WakerTest {
     }
 
     @Test
-    void rejectedExecutorIsSurvived() {
-        Executor full = task -> {
-            throw new java.util.concurrent.RejectedExecutionException("full");
+    void rejectedWakeGivesTheMinuteBack() {
+        boolean[] full = {true};
+        Executor flaky = task -> {
+            if (full[0]) throw new java.util.concurrent.RejectedExecutionException("full");
+            task.run();
         };
-        new Waker(store, push, clock, full).wake(pcId);
+        Waker flakyWaker = new Waker(store, push, clock, flaky);
+        flakyWaker.wake(pcId);
         assertEquals(0, push.pending());
+        assertEquals(0, flakyWaker.trackedCount(), "the rejected wake is not remembered");
+        full[0] = false;
+        flakyWaker.wake(pcId);                           // same instant: the minute was not used up
+        assertEquals(2, push.pending());
     }
 
     @Test
@@ -131,7 +138,24 @@ class WakerTest {
     }
 
     @Test
+    void wakeWithNoTargetsKeepsTheMinute() {
+        String lonely = Ids.pcId();
+        store.addPc(lonely, Ids.hash(Ids.secret()));
+        waker.wake(lonely);
+        assertEquals(0, push.pending());
+        assertEquals(0, waker.trackedCount(), "nothing was sent: nothing is remembered");
+        store.addPushTarget(lonely, "late-token-0123456789");
+        waker.wake(lonely);                              // same instant: allowed
+        assertEquals(1, push.pending());
+        waker.wake(lonely);                              // now the minute counts
+        assertEquals(1, push.pending());
+    }
+
+    @Test
     void rateMapIsSwept() {
+        Waker queued = new Waker(store, push, clock, task -> {
+        });                                              // accepts the jobs and never runs them
+        waker = queued;
         for (int i = 0; i < 100; i++) waker.wake(Ids.pcId());
         assertEquals(100, waker.trackedCount());
         clock.advance(Duration.ofMinutes(2));

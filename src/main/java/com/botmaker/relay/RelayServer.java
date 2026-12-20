@@ -132,7 +132,7 @@ public final class RelayServer implements AutoCloseable {
         connector = bound;
         pairings = made;
         ownPushExecutor = ownPool;
-        cleaner =Executors.newSingleThreadScheduledExecutor(task -> {
+        cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-cleanup");
             thread.setDaemon(true);
             return thread;

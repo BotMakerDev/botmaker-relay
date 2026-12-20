@@ -48,6 +48,7 @@ class RelayMessageTest {
     void recordsWriteTheirOwnJson() {
         assertEquals("{\"type\":\"incoming\",\"v\":1,\"connId\":\"x\"}", new RelayMessage.Incoming("x").json());
         assertEquals("{\"type\":\"paired\",\"v\":1}", new RelayMessage.Paired("").json());
+        assertEquals("{\"type\":\"forget-push\",\"v\":1}", new RelayMessage.ForgetPush().json());
         assertEquals("{\"type\":\"paired\",\"v\":1,\"connId\":\"x\"}", new RelayMessage.Paired("x").json());
         assertEquals("{\"type\":\"register-push\",\"v\":1,\"token\":\"a\\\"b\"}", new RelayMessage.RegisterPush("a\"b").json());
     }

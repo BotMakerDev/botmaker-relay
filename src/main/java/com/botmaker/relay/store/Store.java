@@ -21,13 +21,13 @@ public interface Store {
     /** Marks the PC seen now, which keeps it from the 90-day cleanup. */
     void seen(String pcId);
 
-    /** Registers a phone's FCM token for the PC. A token already known moves to this PC. */
+    /** Registers a phone's FCM token for the PC. One token may be registered for several PCs; a repeat is a no-op. */
     void addPushTarget(String pcId, String fcmToken);
 
     /** The FCM tokens registered for the PC. */
     List<String> pushTargets(String pcId);
 
-    /** Forgets one token (FCM said it is dead). */
+    /** Forgets one token for every PC (FCM said it is dead). */
     void removePushTarget(String fcmToken);
 
     /** Forgets every token of the PC. */

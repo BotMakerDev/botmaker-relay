@@ -71,6 +71,14 @@ public sealed interface RelayMessage {
         }
     }
 
+    /** PC to relay: delete every push registration of this PC (its pairing token was reset). */
+    record ForgetPush() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("forget-push", null, null);
+        }
+    }
+
     /** Relay to phone: the PC is not connected. */
     record Offline() implements RelayMessage {
         @Override
@@ -128,6 +136,7 @@ public sealed interface RelayMessage {
             case "paired" -> paired(node);
             case "refused" -> text(node, "connId").map(Refused::new);
             case "wake" -> Optional.of(new Wake());
+            case "forget-push" -> Optional.of(new ForgetPush());
             case "offline" -> Optional.of(new Offline());
             case "busy" -> Optional.of(new Busy());
             case "register-push" -> text(node, "token").map(RegisterPush::new);

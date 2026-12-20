@@ -70,8 +70,8 @@ public final class PostgresStore implements Store {
 
     @Override
     public void addPushTarget(String pcId, String fcmToken) {
-        update("insert into pilot.push_targets (fcm_token, pc_id) values (?, ?) "
-                + "on conflict (fcm_token) do update set pc_id = excluded.pc_id, last_seen = now()", fcmToken, pcId);
+        update("insert into pilot.push_targets (pc_id, fcm_token) values (?, ?) on conflict do nothing",
+                pcId, fcmToken);
     }
 
     @Override

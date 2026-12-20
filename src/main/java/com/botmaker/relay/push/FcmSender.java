@@ -99,7 +99,7 @@ public final class FcmSender implements PushSender {
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
             if (status / 100 == 2) return Result.SENT;
-            if (status == 404 || unregistered(response.body())) return Result.GONE;
+            if (tokenIsDead(status, response.body())) return Result.GONE;
             if (status == 401) forgetAccessToken();
             RelayServer.log("fcm-send-failed", Map.of("status", status));
             return Result.FAILED;
@@ -125,15 +125,38 @@ public final class FcmSender implements PushSender {
         return root.toString();
     }
 
-    /** True when the error body carries {@code UNREGISTERED} in its details. */
-    private static boolean unregistered(String body) {
+    /**
+     * True only when FCM itself says this token is dead: an error with errorCode {@code UNREGISTERED}; a 404 whose
+     * error status is {@code NOT_FOUND}; or a 400 with errorCode {@code INVALID_ARGUMENT} that points at
+     * {@code message.token} (a field violation or the message). A bare 404 (a wrong base URL, a proxy) or any other
+     * body says nothing about the token.
+     */
+    private static boolean tokenIsDead(int status, String body) {
+        JsonNode error;
         try {
-            JsonNode details = JSON.readTree(body).path("error").path("details");
-            for (JsonNode detail : details) {
-                if ("UNREGISTERED".equals(detail.path("errorCode").asText())) return true;
-            }
+            error = JSON.readTree(body).path("error");
         } catch (IOException | RuntimeException e) {
-            // Not JSON: not a verdict on the token.
+            return false;               // not JSON: not an FCM verdict
+        }
+        if (!error.isObject()) return false;
+        if (hasErrorCode(error, "UNREGISTERED")) return true;
+        if (status == 404) return "NOT_FOUND".equals(error.path("status").asText());
+        return status == 400 && hasErrorCode(error, "INVALID_ARGUMENT") && pointsAtToken(error);
+    }
+
+    private static boolean hasErrorCode(JsonNode error, String code) {
+        for (JsonNode detail : error.path("details")) {
+            if (code.equals(detail.path("errorCode").asText())) return true;
+        }
+        return false;
+    }
+
+    private static boolean pointsAtToken(JsonNode error) {
+        if (error.path("message").asText("").contains("message.token")) return true;
+        for (JsonNode detail : error.path("details")) {
+            for (JsonNode violation : detail.path("fieldViolations")) {
+                if (violation.path("field").asText("").contains("message.token")) return true;
+            }
         }
         return false;
     }
