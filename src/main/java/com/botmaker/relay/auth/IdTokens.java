@@ -8,6 +8,8 @@ import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.KeySourceException;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
+import com.nimbusds.jose.jwk.source.RateLimitReachedException;
+import com.nimbusds.jose.util.DefaultResourceRetriever;
 import com.nimbusds.jose.proc.JWSVerificationKeySelector;
 import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jwt.JWTClaimsSet;
@@ -24,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Checks a Firebase ID token the way Firebase documents it: RS256 with a known {@code kid}; {@code exp} in the future,
@@ -46,6 +49,12 @@ public final class IdTokens {
     /** How long a fetched key set is kept. A token with a key id not in it makes one rate-limited refetch. */
     private static final long KEYS_TTL_MILLIS = 60 * 60 * 1000L;
     private static final long KEYS_REFRESH_TIMEOUT_MILLIS = 15 * 1000L;
+    /** Nimbus's own 500 ms is too tight for a cold TLS fetch from the Pi; a timeout leaves the cache empty for 30 s. */
+    private static final int FETCH_CONNECT_TIMEOUT_MILLIS = 2000;
+    private static final int FETCH_READ_TIMEOUT_MILLIS = 3000;
+    /** Google's key set is about 1.5 KB; 50 KB is room to spare and still a hard stop. */
+    private static final int FETCH_SIZE_LIMIT_BYTES = 50 * 1024;
+    private static final long KEY_LOG_INTERVAL_MILLIS = 60 * 1000L;
 
     /**
      * A token that passed every rule.
@@ -59,6 +68,7 @@ public final class IdTokens {
     private final String projectId;
     private final Clock clock;
     private final DefaultJWTProcessor<SecurityContext> processor = new DefaultJWTProcessor<>();
+    private final AtomicLong lastKeyFailureLog = new AtomicLong(Long.MIN_VALUE / 2);
 
     /**
      * @param projectId the Firebase project id (the token's audience)
@@ -66,6 +76,9 @@ public final class IdTokens {
      * @param clock     the time every check uses
      */
     public IdTokens(String projectId, JWKSource<SecurityContext> keys, Clock clock) {
+        if (projectId == null || projectId.isBlank()) {
+            throw new IllegalArgumentException("The Firebase project id must not be empty");
+        }
         this.projectId = projectId;
         this.clock = clock;
         processor.setJWSKeySelector(new JWSVerificationKeySelector<>(JWSAlgorithm.RS256, keys));
@@ -87,7 +100,9 @@ public final class IdTokens {
     /** A checker that fetches Google's key set over HTTPS and keeps it for an hour. */
     public static IdTokens remote(String projectId, Clock clock) {
         try {
-            JWKSource<SecurityContext> keys = JWKSourceBuilder.<SecurityContext>create(URI.create(JWKS_URL).toURL())
+            DefaultResourceRetriever retriever = new DefaultResourceRetriever(
+                    FETCH_CONNECT_TIMEOUT_MILLIS, FETCH_READ_TIMEOUT_MILLIS, FETCH_SIZE_LIMIT_BYTES);
+            JWKSource<SecurityContext> keys = JWKSourceBuilder.<SecurityContext>create(URI.create(JWKS_URL).toURL(), retriever)
                     .cache(KEYS_TTL_MILLIS, KEYS_REFRESH_TIMEOUT_MILLIS)
                     .rateLimited(true)
                     .retrying(true)
@@ -108,11 +123,23 @@ public final class IdTokens {
             }
             JWTClaimsSet claims = processor.process(signed, null);
             return check(claims);
+        } catch (RateLimitReachedException e) {
+            // Any caller can cause this with a token naming an unknown kid; it says nothing about the key fetch.
+            return Optional.empty();
         } catch (KeySourceException e) {
-            RelayServer.log("id-token-keys-unavailable", Map.of("error", e.getClass().getSimpleName()));
+            logKeyFailure(e);
             return Optional.empty();
         } catch (Exception e) {
             return Optional.empty();
+        }
+    }
+
+    /** Logs a failed key fetch at most once a minute, so a run of failures cannot fill the log. */
+    private void logKeyFailure(KeySourceException e) {
+        long now = clock.millis();
+        long previous = lastKeyFailureLog.get();
+        if (now - previous >= KEY_LOG_INTERVAL_MILLIS && lastKeyFailureLog.compareAndSet(previous, now)) {
+            RelayServer.log("id-token-keys-unavailable", Map.of("error", e.getClass().getSimpleName()));
         }
     }
 

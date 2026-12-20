@@ -7,6 +7,8 @@ import com.botmaker.relay.MutableClock;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.KeySourceException;
+import com.nimbusds.jose.jwk.source.RateLimitReachedException;
 import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jose.jwk.JWKSet;
@@ -20,12 +22,17 @@ import com.nimbusds.jwt.SignedJWT;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IdTokensTest {
@@ -159,6 +166,77 @@ class IdTokensTest {
         assertTrue(tokens.verify(hs.serialize()).isEmpty());
 
         assertTrue(tokens.verify(new PlainJWT(good().build()).serialize()).isEmpty(), "alg none");
+    }
+
+    @Test
+    void rejectsAMissingKeyId() throws Exception {
+        SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).build(), good().build());
+        jwt.sign(new RSASSASigner(signingKey));
+        assertTrue(tokens.verify(jwt.serialize()).isEmpty());
+    }
+
+    /** Firebase's rule is aud == project id; a token that also names another audience is not for this project alone. */
+    @Test
+    void rejectsAnAudienceListWithAnotherEntry() throws Exception {
+        assertTrue(tokens.verify(sign(good().audience(List.of(PROJECT, "another-project")).build())).isEmpty());
+        assertTrue(tokens.verify(sign(good().audience(List.of("another-project", PROJECT)).build())).isEmpty());
+        assertTrue(tokens.verify(sign(good().audience(List.of(PROJECT)).build())).isPresent());
+    }
+
+    @Test
+    void rejectsANullOrBlankProjectId() {
+        ImmutableJWKSet<SecurityContext> keys = new ImmutableJWKSet<>(new JWKSet(signingKey.toPublicJWK()));
+        assertThrows(IllegalArgumentException.class, () -> new IdTokens(null, keys, clock));
+        assertThrows(IllegalArgumentException.class, () -> new IdTokens("", keys, clock));
+        assertThrows(IllegalArgumentException.class, () -> new IdTokens("  ", keys, clock));
+    }
+
+    /** Runs {@code body} with stdout captured and returns what it printed. */
+    private static String captured(Runnable body) {
+        PrintStream original = System.out;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+        try {
+            body.run();
+        } finally {
+            System.setOut(original);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private static long count(String text, String needle) {
+        return text.lines().filter(line -> line.contains(needle)).count();
+    }
+
+    @Test
+    void aRateLimitedKeyRefetchIsNeverLogged() throws Exception {
+        IdTokens limited = new IdTokens(PROJECT, (selector, context) -> {
+            throw new RateLimitReachedException();
+        }, clock);
+        String token = sign(good().build());
+        String log = captured(() -> {
+            for (int i = 0; i < 5; i++) assertTrue(limited.verify(token).isEmpty());
+        });
+        assertEquals("", log);
+    }
+
+    @Test
+    void aKeyFetchFailureIsLoggedAtMostOncePerMinuteWithTheClassOnly() throws Exception {
+        IdTokens failing = new IdTokens(PROJECT, (selector, context) -> {
+            throw new KeySourceException("secret-detail");
+        }, clock);
+        String token = sign(good().build());
+        String first = captured(() -> {
+            for (int i = 0; i < 5; i++) assertTrue(failing.verify(token).isEmpty());
+        });
+        assertEquals(1, count(first, "id-token-keys-unavailable"), first);
+        assertTrue(first.contains("KeySourceException"), first);
+        assertTrue(!first.contains("secret-detail") && !first.contains(token), first);
+
+        clock.advance(Duration.ofSeconds(30));
+        assertEquals(0, count(captured(() -> failing.verify(token)), "id-token-keys-unavailable"));
+        clock.advance(Duration.ofSeconds(31));
+        assertEquals(1, count(captured(() -> failing.verify(token)), "id-token-keys-unavailable"));
     }
 
     @Test
