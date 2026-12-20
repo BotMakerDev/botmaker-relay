@@ -15,6 +15,11 @@ With it set, look for `accounts-enabled` at startup. The health endpoint alone d
 confirm that sign-in works. Sign in on Studio and a phone, then check that the phone
 lists the PC. See [BotPilot privacy](https://botmakerhub.com/privacy/) for retention and deletion.
 
+## Private account dashboard
+
+The [Grafana dashboard](docs/grafana/README.md) combines Firebase sign-ins with PostgreSQL
+PC registrations, devices and approvals. It runs separately from the public relay.
+
 ## Building a release
 
 Run `mvn -B verify` with Java 25 and Docker for the PostgreSQL tests.
