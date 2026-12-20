@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.util.Base64;
 import java.util.Optional;
 
 /**
@@ -39,8 +40,15 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** PC to relay with {@code connId}; relay to phone with an empty {@code connId}, which is left out of the JSON. */
+    /**
+     * PC to relay with {@code connId}; relay to phone with an empty {@code connId}, which is left out of the JSON.
+     * A null {@code connId} is the empty one.
+     */
     record Paired(String connId) implements RelayMessage {
+        public Paired {
+            if (connId == null) connId = "";
+        }
+
         @Override
         public String json() {
             return write("paired", "connId", connId.isEmpty() ? null : connId);
@@ -87,7 +95,10 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** First text frame of each side of a data socket: 16 random bytes, base64url without padding. */
+    /**
+     * First text frame of each side of a data socket: 16 random bytes, base64url without padding. {@link #parse}
+     * rejects any other salt. The relay forwards this one message across the pair.
+     */
     record Hello(String salt) implements RelayMessage {
         @Override
         public String json() {
@@ -114,15 +125,36 @@ public sealed interface RelayMessage {
         return switch (type.textValue()) {
             case "incoming" -> text(node, "connId").map(Incoming::new);
             case "replaced" -> Optional.of(new Replaced());
-            case "paired" -> Optional.of(new Paired(node.path("connId").isTextual() ? node.get("connId").textValue() : ""));
+            case "paired" -> paired(node);
             case "refused" -> text(node, "connId").map(Refused::new);
             case "wake" -> Optional.of(new Wake());
             case "offline" -> Optional.of(new Offline());
             case "busy" -> Optional.of(new Busy());
             case "register-push" -> text(node, "token").map(RegisterPush::new);
-            case "hello" -> text(node, "salt").map(Hello::new);
+            case "hello" -> text(node, "salt").filter(RelayMessage::isSalt).map(Hello::new);
             default -> Optional.empty();
         };
+    }
+
+    /** {@code connId} is optional (the relay's {@code paired} to a phone has none), but a string when present. */
+    private static Optional<RelayMessage> paired(JsonNode node) {
+        JsonNode connId = node.get("connId");
+        if (connId == null) return Optional.of(new Paired(""));
+        if (!connId.isTextual()) return Optional.empty();
+        return Optional.of(new Paired(connId.textValue()));
+    }
+
+    /** 16 bytes as base64url without padding: 22 characters of the URL-safe alphabet. */
+    private static boolean isSalt(String salt) {
+        if (salt.length() != 22 || !salt.chars().allMatch(c -> Character.isLetterOrDigit(c) && c < 128
+                || c == '-' || c == '_')) {
+            return false;
+        }
+        try {
+            return Base64.getUrlDecoder().decode(salt).length == 16;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     /** A required field: a non-empty string. */

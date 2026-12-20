@@ -40,7 +40,7 @@ public final class RelayMain {
             store = new PostgresStore(config.databaseUrl(), config.databaseUser(), password);
         } catch (StoreException e) {
             // One line, no stack trace: the cause can name the host and the user, never the password.
-            System.err.println(e.getMessage() + (e.getCause() == null ? "" : ": " + e.getCause().getMessage()));
+            System.err.println(startFailure(e));
             System.exit(2);
             return;
         }
@@ -57,5 +57,16 @@ public final class RelayMain {
         }, "relay-shutdown"));
         server.start();
         stopped.await();
+    }
+
+    /**
+     * The store's failure as one line: its message, then its cause's message, or the cause's class when that has
+     * none. Line breaks in either become spaces, so a log reader sees one line per failure.
+     */
+    static String startFailure(StoreException e) {
+        Throwable cause = e.getCause();
+        String line = e.getMessage();
+        if (cause != null) line += ": " + (cause.getMessage() == null ? cause.getClass().getName() : cause.getMessage());
+        return line.replaceAll("\\s*\\R\\s*", " ").strip();
     }
 }

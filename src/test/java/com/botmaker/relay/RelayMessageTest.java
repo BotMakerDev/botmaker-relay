@@ -58,6 +58,22 @@ class RelayMessageTest {
     }
 
     @Test
+    void pairedWithANullConnIdIsTheEmptyOne() {
+        assertEquals(new RelayMessage.Paired(""), new RelayMessage.Paired(null));
+        assertEquals("{\"type\":\"paired\",\"v\":1}", new RelayMessage.Paired(null).json());
+        assertTrue(RelayMessage.parse("{\"type\":\"paired\",\"v\":1,\"connId\":null}").isEmpty());
+    }
+
+    @Test
+    void helloSaltMustBeSixteenBytesOfBase64Url() {
+        assertTrue(RelayMessage.parse("{\"type\":\"hello\",\"v\":1,\"salt\":\"_-_-_-_-_-_-_-_-_-_-_w\"}").isPresent());
+        assertTrue(RelayMessage.parse("{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODxA\"}").isEmpty(),
+                "17 bytes");
+        assertTrue(RelayMessage.parse("{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0OD/\"}").isEmpty(),
+                "base64, not base64url");
+    }
+
+    @Test
     void unknownExtraFieldsAreIgnored() {
         assertEquals(Optional.of(new RelayMessage.Wake()), RelayMessage.parse("{\"type\":\"wake\",\"v\":1,\"x\":[1,2]}"));
         assertEquals(Optional.of(new RelayMessage.Refused("c")),

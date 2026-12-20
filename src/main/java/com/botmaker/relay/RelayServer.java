@@ -14,6 +14,7 @@ import org.eclipse.jetty.server.Response;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.util.Callback;
+import org.eclipse.jetty.websocket.server.WebSocketUpgradeHandler;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -27,8 +28,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The relay's one embedded Jetty instance. It binds {@code 127.0.0.1} only: the public side is a reverse proxy
- * (Cloudflare Tunnel, Caddy) on the same machine. For now it answers {@code GET /health} and
- * {@code POST /relay/register}; the sockets come later. A daily task deletes the PCs unseen for 90 days.
+ * (Cloudflare Tunnel, Caddy) on the same machine. It answers {@code GET /health} and {@code POST /relay/register},
+ * and upgrades the PC and phone sockets ({@link Pairings}). A daily task deletes the PCs unseen for 90 days.
  */
 public final class RelayServer implements AutoCloseable {
 
@@ -40,20 +41,30 @@ public final class RelayServer implements AutoCloseable {
     private final RelayConfig config;
     private final Store store;
     private final Clock clock;
+    private final Pairings.Timing timing;
     private final RegisterHandler register;
     private Server server;
     private ServerConnector connector;
     private ScheduledExecutorService cleaner;
+    private Pairings pairings;
 
     public RelayServer(RelayConfig config, Store store) {
-        this(config, store, Clock.systemUTC());
+        this(config, store, Clock.systemUTC(), Pairings.Timing.DEFAULT);
     }
 
-    /** The clock drives the registration limit and the 90-day cutoff; tests pass one they move by hand. */
     RelayServer(RelayConfig config, Store store, Clock clock) {
+        this(config, store, clock, Pairings.Timing.DEFAULT);
+    }
+
+    /**
+     * The clock drives the per-address limits and the 90-day cutoff; tests pass one they move by hand, and shorter
+     * socket timings.
+     */
+    RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing) {
         this.config = config;
         this.store = store;
         this.clock = clock;
+        this.timing = timing;
         this.register = new RegisterHandler(store, config.trustedProxy(), clock);
     }
 
@@ -65,10 +76,14 @@ public final class RelayServer implements AutoCloseable {
         bound.setHost(HOST);
         bound.setPort(config.port());
         built.addConnector(bound);
-        built.setHandler(new Router());
+        Pairings made = new Pairings(store, clock, timing, config.trustedProxy());
+        WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, made::configure);
+        sockets.setHandler(new Router());
+        built.setHandler(sockets);
         try {
             built.start();
         } catch (Exception e) {
+            made.close();
             try {
                 built.stop();
             } catch (Exception stopFailure) {
@@ -78,6 +93,7 @@ public final class RelayServer implements AutoCloseable {
         }
         server = built;
         connector = bound;
+        pairings = made;
         cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-cleanup");
             thread.setDaemon(true);
@@ -98,10 +114,13 @@ public final class RelayServer implements AutoCloseable {
         if (server == null) return;
         Server stopping = server;
         ScheduledExecutorService stoppingCleaner = cleaner;
+        Pairings stoppingPairings = pairings;
         server = null;
         connector = null;
         cleaner = null;
+        pairings = null;
         stoppingCleaner.shutdownNow();
+        stoppingPairings.close();
         stopping.stop();
         log("stop", Map.of());
     }

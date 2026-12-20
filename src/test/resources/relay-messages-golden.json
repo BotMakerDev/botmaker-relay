@@ -18,6 +18,10 @@
     "{\"type\":\"incoming\",\"v\":1}",
     "{\"type\":\"register-push\",\"v\":1}",
     "{\"type\":\"hello\",\"v\":1}",
+    "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0O\"}",
+    "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw==\"}",
+    "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0OD+\"}",
+    "{\"type\":\"paired\",\"v\":1,\"connId\":7}",
     "not json",
     "[{\"type\":\"wake\",\"v\":1}]"
   ]

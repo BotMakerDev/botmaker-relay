@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2026 LiQiyeDev
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.botmaker.relay;
+
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.StatusCode;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ScheduledFuture;
+
+/**
+ * {@code GET /relay/phone/{pcId}}: a phone asking for its PC. Until the PC opens the matching {@link DataSocket},
+ * the phone's frames are held here (its {@code hello}, its first ciphertext), up to {@link #EARLY_LIMIT} bytes;
+ * {@link #attach} sends them on in order, after which frames go straight through.
+ */
+public final class PhoneSocket extends PipeEnd {
+
+    /** What a phone may send before its PC answers. */
+    static final int EARLY_LIMIT = 1024 * 1024;
+
+    /** The client address, for the per-address limits. */
+    final String ip;
+
+    // Set and read by Pairings under its lock.
+    String connId;
+    PcLink link;
+    DataSocket data;
+    ScheduledFuture<?> timeout;
+
+    /** The frames held until {@link #attach}: {@code String} for a hello, {@code byte[]} for ciphertext; then null. */
+    private List<Object> early = new ArrayList<>();
+    private long earlyBytes;
+    private boolean overflowed;
+
+    PhoneSocket(Pairings pairings, String pcId, String ip) {
+        super(pairings, pcId);
+        this.ip = ip;
+    }
+
+    @Override
+    void opened() {
+        pairings.phoneOpened(this);
+    }
+
+    @Override
+    public void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+        synchronized (this) {
+            if (early != null) {
+                byte[] copy = new byte[payload.remaining()];
+                payload.get(copy);
+                hold(copy, copy.length);
+                callback.succeed();
+                return;
+            }
+        }
+        super.onWebSocketBinary(payload, callback);
+    }
+
+    @Override
+    public void onWebSocketText(String message) {
+        synchronized (this) {
+            if (early != null) {
+                if (isHello(message)) hold(message, message.getBytes(StandardCharsets.UTF_8).length);
+                return;
+            }
+        }
+        super.onWebSocketText(message);
+    }
+
+    /** The PC's data socket is open: sends what was held, in order, then lets frames through. */
+    synchronized void attach(DataSocket to) {
+        setPeer(to);
+        if (early == null) return;
+        for (Object frame : early) {
+            if (frame instanceof byte[] bytes) {
+                to.sendBinary(ByteBuffer.wrap(bytes), Callback.NOOP);
+            } else {
+                to.sendText((String) frame);
+            }
+        }
+        early = null;
+    }
+
+    private void hold(Object frame, int size) {
+        if (overflowed) return;
+        earlyBytes += size;
+        if (earlyBytes > EARLY_LIMIT) {
+            overflowed = true;
+            early.clear();
+            close(StatusCode.MESSAGE_TOO_LARGE, "Too much sent before the PC answered");
+            return;
+        }
+        early.add(frame);
+    }
+}

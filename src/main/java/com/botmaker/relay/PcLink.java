@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: 2026 LiQiyeDev
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.botmaker.relay;
+
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
+
+import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Set;
+
+/**
+ * {@code GET /relay/pc}: a PC's control socket, one per {@code pcId}. The relay tells it {@code incoming{connId}}
+ * for each phone; it answers {@code paired} or {@code refused}. Nothing else crosses it. Public because Jetty calls
+ * its listener methods.
+ */
+public final class PcLink implements Session.Listener.AutoDemanding {
+
+    final String pcId;
+    private final Pairings pairings;
+    private volatile Session session;
+
+    /** This PC's phones, waiting or paired. Guarded by the lock of {@link Pairings}. */
+    final Set<PhoneSocket> phones = new HashSet<>();
+
+    PcLink(Pairings pairings, String pcId) {
+        this.pairings = pairings;
+        this.pcId = pcId;
+    }
+
+    @Override
+    public void onWebSocketOpen(Session opened) {
+        session = opened;
+        pairings.controlOpened(this);
+    }
+
+    @Override
+    public void onWebSocketText(String message) {
+        switch (RelayMessage.parse(message).orElse(null)) {
+            case RelayMessage.Paired paired -> pairings.paired(this, paired.connId());
+            case RelayMessage.Refused refused -> pairings.refused(this, refused.connId());
+            case null, default -> {
+            }
+        }
+    }
+
+    @Override
+    public void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+        callback.succeed();
+    }
+
+    @Override
+    public void onWebSocketClose(int status, String reason, Callback callback) {
+        pairings.controlClosed(this);
+        callback.succeed();
+    }
+
+    @Override
+    public void onWebSocketError(Throwable cause) {
+        pairings.controlClosed(this);
+    }
+
+    void send(RelayMessage message) {
+        Session open = session;
+        if (open != null) open.sendText(message.json(), Callback.NOOP);
+    }
+
+    /** Sends {@code message}, then closes. */
+    void sendThenClose(RelayMessage message, int status, String reason) {
+        Session open = session;
+        if (open == null) return;
+        open.sendText(message.json(), Callback.from(() -> open.close(status, reason, Callback.NOOP),
+                failure -> open.close(status, reason, Callback.NOOP)));
+    }
+}

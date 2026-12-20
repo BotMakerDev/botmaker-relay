@@ -1,0 +1,477 @@
+// SPDX-FileCopyrightText: 2026 LiQiyeDev
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.botmaker.relay;
+
+import com.botmaker.relay.store.MemoryStore;
+import com.botmaker.relay.store.Store;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
+import org.eclipse.jetty.websocket.api.StatusCode;
+import org.eclipse.jetty.websocket.api.exceptions.UpgradeException;
+import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
+import org.eclipse.jetty.websocket.client.WebSocketClient;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+/** The relay's sockets end to end: a fake PC and fake phones talk to a real relay through Jetty's client. */
+class PairingsTest {
+
+    private static final Instant T0 = Instant.parse("2026-12-20T10:00:00Z");
+    private static final int MIB = 1024 * 1024;
+    private static final String OFFLINE = "{\"type\":\"offline\",\"v\":1}";
+    private static final String BUSY = "{\"type\":\"busy\",\"v\":1}";
+    private static final String REPLACED = "{\"type\":\"replaced\",\"v\":1}";
+    private static final String PAIRED = "{\"type\":\"paired\",\"v\":1}";
+    private static final String HELLO = "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw\"}";
+    private static final Pairings.Timing TEST_TIMING =
+            new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1));
+
+    private final ObjectMapper json = new ObjectMapper();
+    private final Random random = new Random(7);
+    private MutableClock clock;
+    private Store store;
+    private RelayServer server;
+    private WebSocketClient client;
+    private String pcId;
+    private String secret;
+
+    @BeforeEach
+    void start() throws Exception {
+        clock = new MutableClock(T0);
+        client = new WebSocketClient();
+        client.setMaxBinaryMessageSize(8L * MIB);
+        client.setMaxTextMessageSize(8L * MIB);
+        client.setIdleTimeout(Duration.ofMinutes(5));
+        client.start();
+        startRelay(new MemoryStore(clock), TEST_TIMING);
+        pcId = Ids.pcId();
+        secret = Ids.secret();
+        store.addPc(pcId, Ids.hash(secret));
+    }
+
+    private void startRelay(Store using, Pairings.Timing timing) throws Exception {
+        if (server != null) server.close();
+        store = using;
+        server = new RelayServer(new RelayConfig(0, "u", "u", Path.of("/p"), null, 150, "127.0.0.1"), store, clock,
+                timing);
+        server.start();
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        client.stop();
+        server.close();
+    }
+
+    @Test
+    void phoneReachesPc() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        assertTrue(connId.matches("[a-z2-7]{26}"), connId);
+
+        // Sent before the PC's data socket exists: held, then delivered in order.
+        byte[] early = bytes(1000);
+        phone.text(HELLO);
+        phone.binary(early);
+        Peer data = data(pcId, secret, connId);
+        assertEquals(HELLO, data.nextText(), "hello crosses the pair");
+        assertArrayEquals(early, data.nextBinary());
+
+        byte[] toPhone = bytes(5000);
+        data.text(HELLO);
+        data.binary(toPhone);
+        assertEquals(HELLO, phone.nextText());
+        assertArrayEquals(toPhone, phone.nextBinary());
+
+        // Every other text is the relay's: consumed, never forwarded. The binary after it arrives first.
+        byte[] toPc = bytes(256);
+        phone.text("{\"type\":\"wake\",\"v\":1}");
+        phone.text("not json at all");
+        phone.binary(toPc);
+        assertArrayEquals(toPc, data.nextBinary());
+        byte[] back = bytes(17);
+        data.text("{\"type\":\"register-push\",\"v\":1,\"token\":\"t\"}");
+        data.binary(back);
+        assertArrayEquals(back, phone.nextBinary());
+        assertNull(control.got.poll(), "the control socket saw only the incoming");
+    }
+
+    @Test
+    void offlinePcAnswersOffline() throws Exception {
+        Peer phone = phone(pcId, null);
+        assertEquals(OFFLINE, phone.nextText());
+        phone.awaitClose();
+    }
+
+    @Test
+    void badSecretRejected() throws Exception {
+        assertEquals(401, controlStatus(pcId, Ids.secret()), "wrong secret");
+        assertEquals(401, controlStatus(Ids.pcId(), secret), "unknown pcId");
+        assertEquals(401, upgradeStatus("/relay/pc", new ClientUpgradeRequest()), "no headers");
+        ClientUpgradeRequest noBearer = new ClientUpgradeRequest();
+        noBearer.setHeader("Authorization", secret);
+        noBearer.setHeader("X-Pc-Id", pcId);
+        assertEquals(401, upgradeStatus("/relay/pc", noBearer), "no Bearer prefix");
+    }
+
+    @Test
+    void fifthPhoneRefused() throws Exception {
+        Peer control = control(pcId, secret);
+        List<Peer> phones = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            phones.add(phone(pcId, null));
+            incoming(control);
+        }
+        Peer fifth = phone(pcId, null);
+        assertEquals(BUSY, fifth.nextText());
+        fifth.awaitClose();
+
+        phones.getFirst().session.close();
+        phones.getFirst().awaitClose();
+        phone(pcId, null);
+        incoming(control);
+    }
+
+    @Test
+    void dataSocketTimeout() throws Exception {
+        Peer control = control(pcId, secret);
+        long started = System.nanoTime();
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        assertTrue(phone.closed.await(10, TimeUnit.SECONDS), "the phone was not closed");
+        long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(waited >= 4_500, "closed after " + waited + " ms, before the 5 s wait");
+        assertEquals(404, dataStatus(pcId, secret, connId), "the connId is gone");
+    }
+
+    @Test
+    void secondControlSocketReplacesFirst() throws Exception {
+        Peer first = control(pcId, secret);
+        Peer second = control(pcId, secret);
+        assertEquals(REPLACED, first.nextText());
+        first.awaitClose();
+
+        phone(pcId, null);
+        incoming(second);
+        assertNull(first.got.poll());
+    }
+
+    @Test
+    void pcReconnectsAndPhoneReconnects() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+        byte[] one = bytes(64);
+        phone.binary(one);
+        assertArrayEquals(one, data.nextBinary());
+
+        control.session.close();
+        control.awaitClose();
+        phone.awaitClose();
+        data.awaitClose();
+
+        Peer again = control(pcId, secret);
+        Peer phoneAgain = phone(pcId, null);
+        Peer dataAgain = data(pcId, secret, incoming(again));
+        byte[] two = bytes(64);
+        dataAgain.binary(two);
+        assertArrayEquals(two, phoneAgain.nextBinary());
+
+        // Either end closing closes the other.
+        phoneAgain.session.close();
+        dataAgain.awaitClose();
+    }
+
+    @Test
+    void idleSocketSurvivesPings() throws Exception {
+        startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(1), Duration.ofHours(1)));
+        String quietId = Ids.pcId();
+        String quietSecret = Ids.secret();
+        store.addPc(quietId, Ids.hash(quietSecret));
+
+        Peer pinging = control(pcId, secret);
+        Peer quiet = control(quietId, quietSecret);
+        for (int i = 0; i < 12; i++) {                  // 3 s of pings, three idle timeouts' worth
+            pinging.session.sendPing(ByteBuffer.wrap(new byte[]{(byte) i}), Callback.NOOP);
+            Thread.sleep(250);
+        }
+        quiet.awaitClose();                             // the idle timeout is real: a quiet socket goes
+        assertEquals(1, pinging.closed.getCount(), "the pinging socket was closed");
+        assertTrue(pinging.session.isOpen());
+        assertTrue(pinging.pongs.get() > 0, "the relay answered no ping");
+    }
+
+    @Test
+    void largeFramePasses() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+
+        byte[] up = bytes(4 * MIB);
+        phone.binary(up);
+        assertArrayEquals(up, data.nextBinary());
+        byte[] down = bytes(4 * MIB);
+        data.binary(down);
+        assertArrayEquals(down, phone.nextBinary());
+
+        phone.binary(bytes(4 * MIB + 1));
+        phone.awaitClose();
+        assertEquals(StatusCode.MESSAGE_TOO_LARGE, phone.closeCode);
+        data.awaitClose();
+    }
+
+    @Test
+    void earlyFramesPastOneMibClosePhone() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        incoming(control);
+        phone.binary(bytes(MIB));
+        phone.binary(bytes(1));
+        phone.awaitClose();
+    }
+
+    @Test
+    void refusedCountsAgainstIp() throws Exception {
+        Peer control = control(pcId, secret);
+        String ip = "203.0.113.7";
+        for (int i = 0; i < 5; i++) {
+            Peer phone = phone(pcId, ip);
+            control.text(new RelayMessage.Refused(incoming(control)).json());
+            phone.awaitClose();
+        }
+        assertEquals(429, phoneStatus(pcId, ip));
+        phone(pcId, "198.51.100.1");
+        incoming(control);
+
+        clock.advance(Duration.ofMinutes(9));
+        assertEquals(429, phoneStatus(pcId, ip), "still inside the 10 minutes");
+        clock.advance(Duration.ofMinutes(1));
+        phone(pcId, ip);
+        incoming(control);
+    }
+
+    @Test
+    void pairedRelayedToPhone() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        control.text(new RelayMessage.Paired(Ids.pcId()).json());     // not this phone's: ignored
+        control.text(new RelayMessage.Paired(connId).json());
+        assertEquals(PAIRED, phone.nextText());
+        assertNull(phone.got.poll());
+    }
+
+    @Test
+    void phoneSocketsLimitedPerIp() throws Exception {
+        String ip = "2001:db8:5:6::1";
+        for (int i = 0; i < 30; i++) {
+            phone(pcId, ip).awaitClose();               // offline: answered and closed
+        }
+        assertEquals(429, phoneStatus(pcId, "2001:db8:5:6::ffff"), "the same /64");
+        phone(pcId, "2001:db8:5:7::1").awaitClose();
+        clock.advance(Duration.ofMinutes(1));
+        phone(pcId, ip).awaitClose();
+    }
+
+    @Test
+    void dataSocketNeedsItsOwnConnId() throws Exception {
+        Peer control = control(pcId, secret);
+        phone(pcId, null);
+        String connId = incoming(control);
+        String otherId = Ids.pcId();
+        String otherSecret = Ids.secret();
+        store.addPc(otherId, Ids.hash(otherSecret));
+
+        assertEquals(401, dataStatus(pcId, Ids.secret(), connId), "wrong secret");
+        assertEquals(404, dataStatus(otherId, otherSecret, connId), "another PC's connId");
+        assertEquals(404, dataStatus(pcId, secret, Ids.pcId()), "unknown connId");
+        data(pcId, secret, connId);
+        assertEquals(404, dataStatus(pcId, secret, connId), "already served");
+    }
+
+    @Test
+    void controlSocketMarksThePcSeen() throws Exception {
+        CountDownLatch seen = new CountDownLatch(3);
+        MemoryStore memory = new MemoryStore(clock);
+        Store counting = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("seen") && pcId.equals(args[0])) seen.countDown();
+                    return method.invoke(memory, args);
+                });
+        startRelay(counting, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120),
+                Duration.ofMillis(100)));
+        store.addPc(pcId, Ids.hash(secret));
+
+        control(pcId, secret);
+        assertTrue(seen.await(5, TimeUnit.SECONDS), "seen on connect, then on each tick");
+    }
+
+    // --- helpers ---
+
+    private byte[] bytes(int size) {
+        byte[] out = new byte[size];
+        random.nextBytes(out);
+        return out;
+    }
+
+    private String incoming(Peer control) throws Exception {
+        var node = json.readTree(control.nextText());
+        assertEquals("incoming", node.get("type").asText(), node.toString());
+        return node.get("connId").asText();
+    }
+
+    private Peer control(String id, String withSecret) throws Exception {
+        return connect("/relay/pc", pcHeaders(id, withSecret));
+    }
+
+    private Peer data(String id, String withSecret, String connId) throws Exception {
+        return connect("/relay/pc/" + connId, pcHeaders(id, withSecret));
+    }
+
+    private Peer phone(String id, String forwardedFor) throws Exception {
+        return connect("/relay/phone/" + id, phoneHeaders(forwardedFor));
+    }
+
+    private int controlStatus(String id, String withSecret) throws Exception {
+        return upgradeStatus("/relay/pc", pcHeaders(id, withSecret));
+    }
+
+    private int dataStatus(String id, String withSecret, String connId) throws Exception {
+        return upgradeStatus("/relay/pc/" + connId, pcHeaders(id, withSecret));
+    }
+
+    private int phoneStatus(String id, String forwardedFor) throws Exception {
+        return upgradeStatus("/relay/phone/" + id, phoneHeaders(forwardedFor));
+    }
+
+    private static ClientUpgradeRequest pcHeaders(String id, String withSecret) {
+        ClientUpgradeRequest request = new ClientUpgradeRequest();
+        request.setHeader("Authorization", "Bearer " + withSecret);
+        request.setHeader("X-Pc-Id", id);
+        return request;
+    }
+
+    private static ClientUpgradeRequest phoneHeaders(String forwardedFor) {
+        ClientUpgradeRequest request = new ClientUpgradeRequest();
+        if (forwardedFor != null) request.setHeader("X-Forwarded-For", forwardedFor);
+        return request;
+    }
+
+    private Peer connect(String path, ClientUpgradeRequest request) throws Exception {
+        Peer peer = new Peer();
+        client.connect(peer, uri(path), request).get(5, TimeUnit.SECONDS);
+        return peer;
+    }
+
+    private int upgradeStatus(String path, ClientUpgradeRequest request) throws Exception {
+        try {
+            client.connect(new Peer(), uri(path), request).get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            return assertInstanceOf(UpgradeException.class, e.getCause()).getResponseStatusCode();
+        }
+        fail("the upgrade to " + path + " succeeded");
+        return 0;
+    }
+
+    private URI uri(String path) {
+        return URI.create("ws://127.0.0.1:" + server.port() + path);
+    }
+
+    /** One fake end: it records what arrives and when it closes. */
+    public static final class Peer implements Session.Listener.AutoDemanding {
+        final BlockingQueue<Object> got = new LinkedBlockingQueue<>();
+        final CountDownLatch closed = new CountDownLatch(1);
+        final AtomicInteger pongs = new AtomicInteger();
+        volatile Session session;
+        volatile int closeCode;
+
+        @Override
+        public void onWebSocketOpen(Session opened) {
+            session = opened;
+        }
+
+        @Override
+        public void onWebSocketText(String message) {
+            got.add(message);
+        }
+
+        @Override
+        public void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+            byte[] copy = new byte[payload.remaining()];
+            payload.get(copy);
+            got.add(copy);
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketPong(ByteBuffer payload) {
+            pongs.incrementAndGet();
+        }
+
+        @Override
+        public void onWebSocketClose(int status, String reason, Callback callback) {
+            closeCode = status;
+            closed.countDown();
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketError(Throwable cause) {
+            // A refused upgrade lands here too; the test reads it from the connect future.
+        }
+
+        void text(String message) {
+            session.sendText(message, Callback.NOOP);
+        }
+
+        void binary(byte[] payload) {
+            session.sendBinary(ByteBuffer.wrap(payload), Callback.NOOP);
+        }
+
+        Object next() throws InterruptedException {
+            Object message = got.poll(5, TimeUnit.SECONDS);
+            assertNotNull(message, "nothing arrived");
+            return message;
+        }
+
+        String nextText() throws InterruptedException {
+            return assertInstanceOf(String.class, next());
+        }
+
+        byte[] nextBinary() throws InterruptedException {
+            return assertInstanceOf(byte[].class, next());
+        }
+
+        void awaitClose() throws InterruptedException {
+            assertTrue(closed.await(5, TimeUnit.SECONDS), "the socket was not closed");
+        }
+    }
+}
