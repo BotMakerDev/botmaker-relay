@@ -308,7 +308,7 @@ public final class PostgresStore implements Store {
     @Override
     public void releasePc(String pcId, String uid) {
         tx("Cannot release a PC", c -> {
-            int released = exec(c, "update pilot.pcs set owner_uid = null, name = null "
+            int released = exec(c, "update pilot.pcs set owner_uid = null, name = null, rekey_due = true "
                     + "where pc_id = ? and owner_uid = ?", pcId, uid);
             if (released > 0) dropPcTies(c, pcId);
             return null;
@@ -394,9 +394,15 @@ public final class PostgresStore implements Store {
 
     @Override
     public void approve(String pcId, String deviceId) {
-        update("insert into pilot.device_approvals (pc_id, device_id) "
-                + "select p.pc_id, d.device_id from pilot.pcs p join pilot.devices d on d.uid = p.owner_uid "
-                + "where p.pc_id = ? and d.device_id = ? on conflict do nothing", pcId, deviceId);
+        update(APPROVE_SQL, pcId, deviceId);
+    }
+
+    private static final String APPROVE_SQL = "insert into pilot.device_approvals (pc_id, device_id) "
+            + "select p.pc_id, d.device_id from pilot.pcs p join pilot.devices d on d.uid = p.owner_uid "
+            + "where p.pc_id = ? and d.device_id = ? on conflict do nothing";
+
+    private static void approveIn(Connection c, String pcId, String deviceId) throws SQLException {
+        exec(c, APPROVE_SQL, pcId, deviceId);
     }
 
     @Override
@@ -477,9 +483,14 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public void answerJoin(String requestId, byte[] sealedOrNull) {
-        if (sealedOrNull == null) update("delete from pilot.join_requests where id = ?", requestId);
-        else update("update pilot.join_requests set sealed_reply = ? where id = ?", sealedOrNull, requestId);
+    public boolean answerJoin(String pcId, String requestId, boolean approved) {
+        return tx("Cannot answer a join request", c -> {
+            List<String> devices = strings(c, "delete from pilot.join_requests where id = ? and pc_id = ? and "
+                    + JOIN_LIVE + " returning device_id", requestId, pcId);
+            if (devices.isEmpty()) return false;
+            if (approved) approveIn(c, pcId, devices.get(0));
+            return true;
+        });
     }
 
     @Override
@@ -491,11 +502,14 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public List<Map.Entry<String, byte[]>> takeSealed(String deviceId) {
+    public List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId) {
         try (Slot slot = slot(); Connection c = connect();
              PreparedStatement q = c.prepareStatement(
-                     "delete from pilot.sealed_pairings where device_id = ? returning pc_id, blob")) {
-            q.setString(1, deviceId);
+                     "delete from pilot.sealed_pairings sp using pilot.devices d "
+                             + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? "
+                             + "returning sp.pc_id, sp.blob")) {
+            q.setString(1, uid);
+            q.setString(2, deviceId);
             List<Map.Entry<String, byte[]>> out = new ArrayList<>();
             try (ResultSet rows = q.executeQuery()) {
                 while (rows.next()) out.add(Map.entry(rows.getString(1), rows.getBytes(2)));

@@ -37,7 +37,7 @@ public final class Ids {
         return out.toString();
     }
 
-    /** A device id: 128 random bits in the same form as a PC id. It names a signed-in phone and holds no secret. */
+    /** A device id: 128 random bits in the same form as a PC id. It names a signed-in phone and is not a secret: the account's other devices and its PCs see it. */
     public static String deviceId() {
         return pcId();
     }

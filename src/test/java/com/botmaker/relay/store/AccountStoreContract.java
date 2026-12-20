@@ -150,7 +150,7 @@ abstract class AccountStoreContract {
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(0)).isPresent());      // the 10th of the account
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isEmpty(), "an 11th pending request on one account");
 
-        s.answerJoin(first.get().requestId(), null);                              // refused: the slot is free
+        assertTrue(s.answerJoin(pcs.get(0), first.get().requestId(), false));     // refused: the slot is free
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isPresent());
     }
 
@@ -171,15 +171,57 @@ abstract class AccountStoreContract {
     }
 
     @Test
-    void answeredJoinsStayUntilTheyExpire() {
+    void answerJoinIsScopedToThePcAndDeletesTheRequest() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String otherPc = ownedPc(s, "u2", "B");
+        String d = s.addDevice("u1", KEY, "Phone");
+        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
+
+        assertFalse(s.answerJoin(otherPc, join.requestId(), true), "another PC answers: refused");
+        assertFalse(s.answerJoin(otherPc, join.requestId(), false));
+        assertFalse(s.isApproved(pc, d));
+        assertEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "still pending");
+        assertFalse(s.answerJoin(pc, "no-such-request", true), "an unknown request");
+
+        assertTrue(s.answerJoin(pc, join.requestId(), true), "the right PC approves");
+        assertTrue(s.isApproved(pc, d), "approving records the approval");
+        assertFalse(s.answerJoin(pc, join.requestId(), true), "answered once: the row is gone");
+        assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "nothing left to expire");
+
+        s.removeDevice("u1", d);
+        String d2 = s.addDevice("u1", KEY, "Other");
+        Store.JoinRow second = s.addJoin("u1", pc, d2).orElseThrow();
+        assertTrue(s.answerJoin(pc, second.requestId(), false), "a refusal answers too");
+        assertFalse(s.isApproved(pc, d2), "a refusal approves nothing");
+        assertNotEquals(second.requestId(), s.addJoin("u1", pc, d2).orElseThrow().requestId(), "the row was deleted");
+    }
+
+    @Test
+    void releasePcMarksRekeyDue() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
         String d = s.addDevice("u1", KEY, "Phone");
-        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
-        s.answerJoin(join.requestId(), new byte[]{5});
-        s.answerJoin("no-such-request", new byte[]{5}); // unknown id: no error
-        s.answerJoin("no-such-request", null);
-        assertEquals(1, s.expire(later(Duration.ofMinutes(11))), "the answered request still goes at 10 minutes");
+        s.approve(pc, d);
+        assertFalse(s.rekeyDue(pc));
+        s.releasePc(pc, "u2");
+        assertFalse(s.rekeyDue(pc), "not the owner: nothing changes");
+        s.releasePc(pc, "u1");
+        assertTrue(s.rekeyDue(pc), "the account's phones still hold the pairing: the PC must re-key");
+        assertFalse(s.isApproved(pc, d));
+    }
+
+    @Test
+    void takeSealedRefusesAnotherUid() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String d = s.addDevice("u1", KEY, "One");
+        s.addDevice("u2", KEY, "Theirs");
+        s.approve(pc, d);
+        s.putSealed(pc, d, new byte[]{1});
+        assertEquals(List.of(), s.takeSealed("u2", d), "another account names the device id: nothing taken");
+        assertEquals(List.of(), s.takeSealed("nobody", d));
+        assertEquals(1, s.takeSealed("u1", d).size(), "the blob was left in place for its owner");
     }
 
     @Test
@@ -233,15 +275,15 @@ abstract class AccountStoreContract {
         s.putSealed(a, d2, new byte[]{4});
         s.putSealed(b, d2, new byte[]{5});               // d2 is not approved for b: nothing stored
 
-        List<Map.Entry<String, byte[]>> taken = s.takeSealed(d1);
+        List<Map.Entry<String, byte[]>> taken = s.takeSealed("u1", d1);
         assertEquals(2, taken.size());
         for (Map.Entry<String, byte[]> e : taken) {
             assertArrayEquals(e.getKey().equals(a) ? new byte[]{2} : new byte[]{3}, e.getValue());
         }
         assertEquals(sortedOf(a, b), taken.stream().map(Map.Entry::getKey).toList(), "ordered by PC id");
-        assertEquals(List.of(), s.takeSealed(d1), "deleted on read");
-        assertEquals(1, s.takeSealed(d2).size(), "another device's blobs were untouched");
-        assertEquals(List.of(), s.takeSealed("no-such-device"));
+        assertEquals(List.of(), s.takeSealed("u1", d1), "deleted on read");
+        assertEquals(1, s.takeSealed("u1", d2).size(), "another device's blobs were untouched");
+        assertEquals(List.of(), s.takeSealed("u1", "no-such-device"));
     }
 
     @Test
@@ -260,7 +302,7 @@ abstract class AccountStoreContract {
         assertEquals(sortedOf(a, b), s.deleteAccount("u1").stream().sorted().toList());
         assertEquals(List.of(), s.pcsOf("u1", d));
         assertEquals(List.of(), s.devicesOf("u1"));
-        assertEquals(List.of(), s.takeSealed(d));
+        assertEquals(List.of(), s.takeSealed("u1", d));
         assertTrue(s.rekeyDue(a));
         assertTrue(s.rekeyDue(b));
         assertFalse(s.isApproved(a, d));
@@ -297,7 +339,7 @@ abstract class AccountStoreContract {
         s.putSealed(pc, d, new byte[]{1});
         assertEquals(0, s.expire(later(Duration.ofDays(29))));
         assertEquals(1, s.expire(later(Duration.ofDays(31))));
-        assertEquals(List.of(), s.takeSealed(d));
+        assertEquals(List.of(), s.takeSealed("u1", d));
         assertTrue(s.isApproved(pc, d), "the approval stays; only the blob goes");
     }
 

@@ -53,8 +53,8 @@ public interface Store {
     /** Deletes the PCs last seen before {@code cutoff}, and their tokens; returns how many PCs went. */
     int deleteUnseenSince(Instant cutoff);
 
-    // ---- Accounts. Every method below is scoped by the caller's verified uid (or by a device id only a signed-in
-    // phone knows); none reads or changes another account's rows. They hold no email, no person's name, no token.
+    // ---- Accounts. Every method below is scoped in SQL by the caller's verified uid or by the PC it speaks for; none
+    // reads or changes another account's rows. They hold no email, no person's name, no token.
 
     /** A PC as its owner's phone lists it: {@code approved} says whether the asking device holds its pairing. */
     record PcRow(String pcId, String name, boolean approved) {
@@ -80,7 +80,8 @@ public interface Store {
 
     /**
      * {@code uid} gives the PC up, if it owns it: the PC has no owner afterwards and no approvals, join requests or
-     * sealed pairings. Anyone else's call changes nothing.
+     * sealed pairings, and is marked {@code rekey_due} (the account's phones still hold its pairing, and the PC may
+     * change hands). Anyone else's call changes nothing.
      */
     void releasePc(String pcId, String uid);
 
@@ -116,8 +117,12 @@ public interface Store {
      */
     Optional<JoinRow> addJoin(String uid, String pcId, String deviceId);
 
-    /** Answers a join request: a sealed reply keeps it (until it expires); {@code null}, a refusal, deletes it. */
-    void answerJoin(String requestId, byte[] sealedOrNull);
+    /**
+     * Answers a join request of the PC {@code pcId}, and deletes it (approved or refused). {@code approved} also
+     * records the approval, like {@link #approve}; the caller then {@link #putSealed puts} the sealed pairing. False,
+     * and nothing changed, when the request does not exist or belongs to another PC.
+     */
+    boolean answerJoin(String pcId, String requestId, boolean approved);
 
     /**
      * Keeps the sealed pairing for a device (a newer one replaces the older). Only for a device already
@@ -125,8 +130,11 @@ public interface Store {
      */
     void putSealed(String pcId, String deviceId, byte[] blob);
 
-    /** Returns the device's sealed pairings, pcId to blob, and deletes them. The caller proves the device is its own. */
-    List<Map.Entry<String, byte[]>> takeSealed(String deviceId);
+    /**
+     * Returns the sealed pairings (pcId to blob, ordered by pcId) of {@code uid}'s device, and deletes them. Another
+     * account's device id takes nothing and leaves its rows.
+     */
+    List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId);
 
     /** True when the PC must re-key before the relay routes any phone to it. */
     boolean rekeyDue(String pcId);

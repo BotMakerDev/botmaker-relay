@@ -125,7 +125,7 @@ public final class MemoryStore implements Store {
     private record Device(String uid, String name, byte[] publicKey, Instant created, Instant lastSeen) {
     }
 
-    private record Join(String requestId, String pcId, String deviceId, Instant created, byte[] reply) {
+    private record Join(String requestId, String pcId, String deviceId, Instant created) {
     }
 
     private record Sealed(byte[] blob, Instant created) {
@@ -168,6 +168,7 @@ public final class MemoryStore implements Store {
         owners.remove(pcId);
         pcNames.remove(pcId);
         dropPcTies(pcId);
+        rekey.add(pcId);
     }
 
     /** A PC with no owner holds no approvals, join requests or sealed pairings. */
@@ -255,7 +256,7 @@ public final class MemoryStore implements Store {
                 >= MAX_JOINS_PER_ACCOUNT) {
             return Optional.empty();
         }
-        Join join = new Join(Ids.joinId(), pcId, deviceId, clock.instant(), null);
+        Join join = new Join(Ids.joinId(), pcId, deviceId, clock.instant());
         joins.put(join.requestId(), join);
         return Optional.of(row(join, device));
     }
@@ -266,12 +267,14 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized void answerJoin(String requestId, byte[] sealedOrNull) {
+    public synchronized boolean answerJoin(String pcId, String requestId, boolean approved) {
         Join join = joins.get(requestId);
-        if (join == null) return;
-        if (sealedOrNull == null) joins.remove(requestId);
-        else joins.put(requestId, new Join(requestId, join.pcId(), join.deviceId(), join.created(),
-                sealedOrNull.clone()));
+        if (join == null || !join.pcId().equals(pcId) || !join.created().isAfter(clock.instant().minus(JOIN_TTL))) {
+            return false;
+        }
+        joins.remove(requestId);
+        if (approved) approve(pcId, join.deviceId());
+        return true;
     }
 
     @Override
@@ -281,7 +284,9 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized List<Map.Entry<String, byte[]>> takeSealed(String deviceId) {
+    public synchronized List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId) {
+        Device device = devices.get(deviceId);
+        if (device == null || !device.uid().equals(uid)) return List.of();
         Map<String, Sealed> byPc = sealed.remove(deviceId);
         if (byPc == null) return List.of();
         return byPc.entrySet().stream()

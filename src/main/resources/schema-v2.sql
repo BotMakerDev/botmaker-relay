@@ -42,13 +42,12 @@ create table if not exists pilot.device_approvals (
 
 create index if not exists device_approvals_device on pilot.device_approvals (device_id);
 
--- A phone asking to join a PC. Dropped after 10 minutes, when refused, or with the device or the PC.
+-- A phone asking to join a PC. Dropped after 10 minutes, when answered (approved or refused), or with the device or the PC.
 create table if not exists pilot.join_requests (
     id           text primary key,
     pc_id        text        not null references pilot.pcs (pc_id) on delete cascade,
     device_id    text        not null references pilot.devices (device_id) on delete cascade,
-    created      timestamptz not null default now(),
-    sealed_reply bytea
+    created      timestamptz not null default now()
 );
 
 create index if not exists join_requests_pc on pilot.join_requests (pc_id);
