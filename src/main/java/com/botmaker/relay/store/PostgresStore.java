@@ -90,6 +90,35 @@ public final class PostgresStore implements Store {
                 pcId, fcmToken);
     }
 
+    /**
+     * One statement: the insert happens only while the PC holds fewer than {@code max} tokens, and the select says
+     * whether the token is held after it. Calls for one PC run on one relay thread, so two never race on its cap.
+     */
+    @Override
+    public boolean addPushTarget(String pcId, String fcmToken, int max) {
+        String sql = """
+                with added as (
+                    insert into pilot.push_targets (pc_id, fcm_token)
+                    select ?, ? where (select count(*) from pilot.push_targets where pc_id = ?) < ?
+                    on conflict do nothing
+                    returning 1)
+                select exists (select 1 from added)
+                    or exists (select 1 from pilot.push_targets where pc_id = ? and fcm_token = ?)""";
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+            q.setString(1, pcId);
+            q.setString(2, fcmToken);
+            q.setString(3, pcId);
+            q.setInt(4, max);
+            q.setString(5, pcId);
+            q.setString(6, fcmToken);
+            try (ResultSet rows = q.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new StoreException("Cannot write to the database", e);
+        }
+    }
+
     @Override
     public List<String> pushTargets(String pcId) {
         try (Slot slot = slot(); Connection c = connect();

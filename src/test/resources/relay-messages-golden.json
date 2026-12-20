@@ -11,6 +11,8 @@
     {"name": "busy", "json": "{\"type\":\"busy\",\"v\":1}"},
     {"name": "register-push", "json": "{\"type\":\"register-push\",\"v\":1,\"token\":\"fcm-token-123\"}"},
     {"name": "unregister-push", "json": "{\"type\":\"unregister-push\",\"v\":1,\"token\":\"fcm-token-123\"}"},
+    {"name": "push-ack", "json": "{\"type\":\"push-ack\",\"v\":1,\"of\":\"unregister-push\"}"},
+    {"name": "push-nack", "json": "{\"type\":\"push-nack\",\"v\":1,\"of\":\"forget-push\"}"},
     {"name": "hello", "json": "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw\"}"}
   ],
   "rejected": [
@@ -23,6 +25,8 @@
     "{\"type\":\"register-push\",\"v\":1}",
     "{\"type\":\"unregister-push\",\"v\":1}",
     "{\"type\":\"unregister-push\",\"v\":1,\"token\":\"\"}",
+    "{\"type\":\"push-ack\",\"v\":1}",
+    "{\"type\":\"push-nack\",\"v\":1,\"of\":\"\"}",
     "{\"type\":\"hello\",\"v\":1}",
     "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0O\"}",
     "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw==\"}",

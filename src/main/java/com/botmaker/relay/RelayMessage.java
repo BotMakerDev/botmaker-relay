@@ -115,6 +115,28 @@ public sealed interface RelayMessage {
     }
 
     /**
+     * Relay to the sender of a push change ({@code of}: {@code register-push}, {@code unregister-push} from a phone,
+     * {@code forget-push} from a PC): the change is stored.
+     */
+    record PushAck(String of) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("push-ack", "of", of);
+        }
+    }
+
+    /**
+     * Relay to the sender of a push change: it was not made (the relay is busy, the database failed, or a register is
+     * over the PC's cap). The sender tries again later; nothing was dropped silently.
+     */
+    record PushNack(String of) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("push-nack", "of", of);
+        }
+    }
+
+    /**
      * First text frame of each side of a data socket: 16 random bytes, base64url without padding. {@link #parse}
      * rejects any other salt. The relay forwards this one message across the pair.
      */
@@ -152,6 +174,8 @@ public sealed interface RelayMessage {
             case "busy" -> Optional.of(new Busy());
             case "register-push" -> text(node, "token").map(RegisterPush::new);
             case "unregister-push" -> text(node, "token").map(UnregisterPush::new);
+            case "push-ack" -> text(node, "of").map(PushAck::new);
+            case "push-nack" -> text(node, "of").map(PushNack::new);
             case "hello" -> text(node, "salt").filter(RelayMessage::isSalt).map(Hello::new);
             default -> Optional.empty();
         };

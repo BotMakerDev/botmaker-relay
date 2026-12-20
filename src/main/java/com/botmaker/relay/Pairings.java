@@ -36,7 +36,8 @@ import java.util.regex.Pattern;
  * refusal, so sockets that only ping cannot hold a PC's slots.
  *
  * <p>Every socket's texts are capped at {@link #MAX_TEXT} bytes and {@link MessageRate}; the database calls sockets
- * cause run on one store thread with a bounded queue.
+ * cause run on {@link #STORE_STRIPES} store threads (one per PC, by {@code pcId}), each with a bounded queue, and a
+ * push change that cannot run is answered {@code push-nack}.
  *
  * <p>It also holds the bandwidth caps: each {@link DataSocket} has its own bucket for what the PC sends to its phone,
  * and one shared bucket covers them all. A phone arriving while the shared one carried 90 % of its cap over the
@@ -51,22 +52,11 @@ final class Pairings implements AutoCloseable {
     static final int MAX_MESSAGE = 4 * 1024 * 1024;
     /** A text frame's cap on every socket: relay messages are small (the largest, a push token, is 4096 characters). */
     static final int MAX_TEXT = 8 * 1024;
-    /** Droppable database calls (seen) queued in all; past this many, one is dropped and logged. */
-    static final int STORE_QUEUE = 256;
-    /** Droppable database calls queued for one PC and its phones, at most. */
-    static final int STORE_PER_PC = 16;
     /**
-     * The store thread's queue, a hard bound: {@link #STORE_QUEUE} droppable calls, one drain of the push changes and
-     * room for {@link #flushStore}. Push changes wait in a map of one bounded record per PC, not in it.
+     * Store threads: a PC's database calls always run on the same one ({@code pcId}'s stripe), so one socket's
+     * register and unregister of a token apply in the order sent. As many as the database connections.
      */
-    static final int STORE_SLOTS = STORE_QUEUE + 8;
-    /** Push changes (forget, register, unregister) the database failed are tried again this long after. */
-    static final Duration REVOKE_RETRY = Duration.ofSeconds(30);
-    /** Unregisters one PC may have pending while its stored tokens are not known yet. */
-    static final int MAX_PENDING_REMOVES = 40;
-    /** PCs' stored tokens, and PCs' forget intervals, kept before old ones are swept. */
-    static final int KNOWN_KEPT = 1024;
-    static final int FORGETS_KEPT = 1024;
+    static final int STORE_STRIPES = 4;
     static final int PHONES_PER_MINUTE = 30;
     static final int MAX_PUSH_TARGETS = 10;
     static final int MAX_PUSH_TOKEN = 4096;
@@ -87,17 +77,14 @@ final class Pairings implements AutoCloseable {
      * @param pairWait  how long a phone whose data socket is open may stay without the PC's {@code paired} (20 s);
      *                  past it the phone is closed with 1008 and counted as a refusal, so sockets that never pair
      *                  cannot hold a PC's {@link #MAX_PHONES} slots
-     * @param forgetEvery a PC's {@code forget-push} runs at most once in this (10 s); one asked for sooner runs at
-     *                    its end, once
      */
-    record Timing(Duration dataWait, Duration idle, Duration seenEvery, Duration pairWait, Duration forgetEvery) {
+    record Timing(Duration dataWait, Duration idle, Duration seenEvery, Duration pairWait) {
         static final Duration PAIR_WAIT = Duration.ofSeconds(20);
-        static final Duration FORGET_EVERY = Duration.ofSeconds(10);
         static final Timing DEFAULT = new Timing(Duration.ofSeconds(10), Duration.ofSeconds(120), Duration.ofHours(1));
 
-        /** With the default {@link #PAIR_WAIT} and {@link #FORGET_EVERY}. */
+        /** With the default {@link #PAIR_WAIT}. */
         Timing(Duration dataWait, Duration idle, Duration seenEvery) {
-            this(dataWait, idle, seenEvery, PAIR_WAIT, FORGET_EVERY);
+            this(dataWait, idle, seenEvery, PAIR_WAIT);
         }
     }
 
@@ -109,9 +96,16 @@ final class Pairings implements AutoCloseable {
      *
      * @param socketBytesPerSecond each data socket's own cap ({@link #SOCKET}, 3 Mbit/s)
      * @param totalBytesPerSecond  all data sockets together
+     * @param storeQueue           database calls waiting on each store thread, at most ({@link #STORE_QUEUE}); past
+     *                             it a push change is answered {@code push-nack} and {@code seen} is skipped
      */
-    record Caps(long socketBytesPerSecond, long totalBytesPerSecond) {
+    record Caps(long socketBytesPerSecond, long totalBytesPerSecond, int storeQueue) {
         static final long SOCKET = 375_000;
+        static final int STORE_QUEUE = 64;
+
+        Caps(long socketBytesPerSecond, long totalBytesPerSecond) {
+            this(socketBytesPerSecond, totalBytesPerSecond, STORE_QUEUE);
+        }
 
         /** The default per-socket cap and a total of {@code totalMbit} Mbit/s. */
         static Caps of(int totalMbit) {
@@ -121,7 +115,6 @@ final class Pairings implements AutoCloseable {
 
     private final Store store;
     private final Waker waker;
-    private final Object pushLock = new Object();
     private final Clock clock;
     private final Timing timing;
     private final Caps caps;
@@ -132,23 +125,11 @@ final class Pairings implements AutoCloseable {
     private final Throttle total;
     private final ScheduledExecutorService pacer;
     /**
-     * One thread for the database calls sockets ask for (seen, register, unregister and forget push), with a bounded
-     * queue ({@link #STORE_SLOTS}): {@code seen} calls are capped per PC and dropped past it, push changes are merged
-     * into one bounded record per PC; none holds a Jetty thread or opens many connections.
+     * The database calls sockets ask for (seen, register, unregister and forget push), off the socket threads: a
+     * bounded queue per store thread, so a flood waits there or is refused, never holds Jetty threads, and never opens
+     * more connections than the store has.
      */
-    private final ThreadPoolExecutor storeWork;
-    private final Object storeLock = new Object();
-    // Guarded by storeLock: what waits on the store thread.
-    private final java.util.Set<String> queuedKeys = new java.util.HashSet<>();
-    private final Map<String, Integer> queuedPerPc = new HashMap<>();
-    private int queuedOptional;
-    /** The push changes owed, one record per PC, oldest first. */
-    private final Map<String, PushChanges> changes = new java.util.LinkedHashMap<>();
-    private boolean drainQueued;
-    /** What the store held for a PC after its last changes; at most {@link #KNOWN_KEPT} PCs. */
-    private final Map<String, java.util.Set<String>> known = new HashMap<>();
-    // Guarded by this: each PC's forget-push interval, kept across its control sockets.
-    private final Map<String, ForgetRate> forgets = new HashMap<>();
+    private final StripedWork storeWork;
 
     // Guarded by this.
     private final Map<String, PcLink> links = new HashMap<>();
@@ -175,12 +156,7 @@ final class Pairings implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
-        this.storeWork = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(STORE_SLOTS), task -> {
-                    Thread thread = new Thread(task, "relay-store");
-                    thread.setDaemon(true);
-                    return thread;
-                });
+        this.storeWork = new StripedWork(STORE_STRIPES, caps.storeQueue(), "relay-store");
         long every = timing.seenEvery().toMillis();
         timer.scheduleAtFixedRate(this::tick, every, every, TimeUnit.MILLISECONDS);
     }
@@ -290,308 +266,79 @@ final class Pairings implements AutoCloseable {
         waker.wake(link.pcId);
     }
 
-    /**
-     * The PC reset its token: forget every push registration it has. At most once per {@link Timing#forgetEvery} per
-     * PC (not per control socket, so a reconnect does not reset it); one asked for sooner is kept (once, however many
-     * came) and runs when the interval ends.
-     */
+    // --- push registrations ---
+    //
+    // Each change is one idempotent SQL statement, run on the PC's store thread (so a socket's changes apply in the
+    // order it sent them), and answered on the socket that asked: push-ack once it is done, push-nack when the
+    // queue is full, the database failed, or a register is over the cap. A nack is never silent and never widened:
+    // the sender retries (the PC sends forget-push again, the app keeps its unregistration as a debt).
+
+    /** The PC reset its token: every push registration of this PC goes. */
     void forgetPush(PcLink link) {
         String pcId = link.pcId;
-        long wait;
-        synchronized (this) {
-            long now = System.nanoTime();
-            if (forgets.size() > FORGETS_KEPT) {
-                forgets.values().removeIf(f -> !f.pending && now - f.lastNanos >= timing.forgetEvery().toNanos());
-            }
-            ForgetRate rate = forgets.get(pcId);
-            if (rate != null && rate.pending) return;
-            wait = rate == null ? 0 : timing.forgetEvery().toNanos() - (now - rate.lastNanos);
-            if (rate == null) forgets.put(pcId, rate = new ForgetRate());
-            if (wait > 0) {
-                rate.pending = true;
-            } else {
-                rate.lastNanos = now;
-            }
-        }
-        if (wait <= 0) {
-            revokeAll(pcId);
-            return;
-        }
-        try {
-            timer.schedule(() -> {
-                synchronized (this) {
-                    ForgetRate rate = forgets.computeIfAbsent(pcId, id -> new ForgetRate());
-                    rate.pending = false;
-                    rate.lastNanos = System.nanoTime();
-                }
-                revokeAll(pcId);
-            }, wait, TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException stopping) {
-            // The relay is stopping: the PC sends its owed forget-push again on its next connection.
-        }
-    }
-
-    /** When one PC last forgot (System.nanoTime) and whether a forget waits for its interval; guarded by this. */
-    private static final class ForgetRate {
-        long lastNanos;
-        boolean pending;
-    }
-
-    /**
-     * A paired phone offers its FCM token. Ignored when blank or over {@value #MAX_PUSH_TOKEN} characters, when the PC
-     * already has {@value #MAX_PUSH_TARGETS} tokens, and when the token is already there. Runs on the store thread.
-     */
-    void registerPush(String pcId, String token) {
-        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
-        synchronized (storeLock) {
-            PushChanges owed = changes.computeIfAbsent(pcId, id -> new PushChanges());
-            if (!Boolean.TRUE.equals(owed.tokens.get(token)) && owed.count(true) >= MAX_PUSH_TARGETS) {
-                // A register may be lost: its phone registers again on its next connection.
-                RelayServer.log("push-register-dropped", Map.of("pcId", pcId, "reason", "too many pending"));
-                if (owed.isEmpty()) changes.remove(pcId);
-                return;
-            }
-            owed.put(token, true);
-            drainSoon();
-        }
-    }
-
-    /**
-     * A paired phone forgot this PC: drop that token for this PC only; on the store thread, never dropped while it
-     * may be stored. A phone revokes tokens, never all of them: only the PC's {@code forget-push} does. Past
-     * {@value #MAX_PUSH_TARGETS} pending, what goes is a token known not to be stored for this PC (a PC holds at most
-     * {@value #MAX_PUSH_TARGETS}, so among more pending ones some are not); while the PC's tokens are not known yet,
-     * up to {@link #MAX_PENDING_REMOVES} wait.
-     */
-    void unregisterPush(String pcId, String token) {
-        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
-        synchronized (storeLock) {
-            PushChanges owed = changes.computeIfAbsent(pcId, id -> new PushChanges());
-            if (!Boolean.FALSE.equals(owed.tokens.get(token)) && owed.count(false) >= MAX_PUSH_TARGETS) {
-                java.util.Set<String> stored = known.get(pcId);
-                if (stored != null && !stored.contains(token)) {
-                    RelayServer.log("push-unregister-dropped", Map.of("pcId", pcId, "reason", "not stored"));
-                    if (owed.isEmpty()) changes.remove(pcId);
-                    return;
-                }
-                String spare = null;
-                if (stored != null) {
-                    for (var change : owed.tokens.entrySet()) {
-                        if (!change.getValue() && !stored.contains(change.getKey())) {
-                            spare = change.getKey();
-                            break;
-                        }
-                    }
-                }
-                if (spare != null) {
-                    owed.tokens.remove(spare);              // a no-op: that token is not stored
-                } else if (stored == null && owed.count(false) >= MAX_PENDING_REMOVES) {
-                    RelayServer.log("push-unregister-dropped", Map.of("pcId", pcId, "reason", "too many pending"));
-                    return;
-                }
-            }
-            owed.put(token, false);
-            drainSoon();
-        }
-    }
-
-    /** Every push registration of {@code pcId} goes; on the store thread, never dropped, at most one waiting. */
-    private void revokeAll(String pcId) {
-        synchronized (storeLock) {
-            PushChanges owed = changes.computeIfAbsent(pcId, id -> new PushChanges());
-            owed.forgetAll = true;
-            owed.tokens.clear();                            // registers asked for after this one land after it
-            drainSoon();
-        }
-    }
-
-    /**
-     * One PC's pending push changes: a forget of every token ({@code forgetAll}), then per token the last thing
-     * asked (true: register, false: unregister), in the order first asked. One per PC, merged in place: changes are
-     * never lost to a full queue and cannot pile up (at most {@value #MAX_PUSH_TARGETS} registers and
-     * {@link #MAX_PENDING_REMOVES} unregisters), and one token's register and unregister keep the order they came in.
-     * Guarded by storeLock.
-     */
-    private static final class PushChanges {
-        boolean forgetAll;
-        final Map<String, Boolean> tokens = new java.util.LinkedHashMap<>();
-        int failures;
-
-        /** The last change asked for a token goes last. */
-        void put(String token, boolean add) {
-            tokens.remove(token);
-            tokens.put(token, add);
-        }
-
-        int count(boolean add) {
-            int n = 0;
-            for (boolean value : tokens.values()) if (value == add) n++;
-            return n;
-        }
-
-        boolean isEmpty() {
-            return !forgetAll && tokens.isEmpty();
-        }
-    }
-
-    /** Puts one drain of {@link #changes} on the store thread unless one already waits there. Holds storeLock. */
-    private void drainSoon() {
-        if (drainQueued) return;
-        drainQueued = true;
-        submit(this::drain);
-    }
-
-    /** On the store thread: applies every PC's pending push changes, oldest PC first. */
-    private void drain() {
-        while (true) {
-            String pcId;
-            PushChanges owed;
-            synchronized (storeLock) {
-                var first = changes.entrySet().iterator();
-                if (!first.hasNext()) {
-                    drainQueued = false;
-                    return;
-                }
-                var entry = first.next();
-                first.remove();
-                pcId = entry.getKey();
-                owed = entry.getValue();
-            }
-            try {
-                apply(pcId, owed);
-            } catch (RuntimeException e) {
-                failed(pcId, owed, e);
-            }
-        }
-    }
-
-    /** On the store thread: one PC's changes, then what is stored for it is remembered for {@link #unregisterPush}. */
-    private void apply(String pcId, PushChanges owed) {
-        java.util.Set<String> stored;
-        int added = 0;
-        int removed = 0;
-        synchronized (pushLock) {
-            if (owed.forgetAll) {
-                store.removePushTargets(pcId);
-                stored = new java.util.LinkedHashSet<>();
-                RelayServer.log("push-forgotten", Map.of("pcId", pcId));
-            } else {
-                stored = new java.util.LinkedHashSet<>(store.pushTargets(pcId));
-            }
-            for (var change : owed.tokens.entrySet()) {
-                String token = change.getKey();
-                if (change.getValue()) {
-                    if (stored.contains(token)) continue;
-                    if (stored.size() >= MAX_PUSH_TARGETS) {
-                        RelayServer.log("push-register-ignored", Map.of("pcId", pcId, "reason", "too many targets"));
-                        continue;
-                    }
-                    store.addPushTarget(pcId, token);
-                    stored.add(token);
-                    added++;
-                } else if (stored.remove(token)) {
-                    store.removePushTarget(pcId, token);
-                    removed++;
-                }
-            }
-        }
-        if (added > 0) RelayServer.log("push-registered", Map.of("pcId", pcId, "tokens", added));
-        if (removed > 0) RelayServer.log("push-unregistered", Map.of("pcId", pcId, "tokens", removed));
-        synchronized (storeLock) {
-            if (known.size() >= KNOWN_KEPT && !known.containsKey(pcId)) known.clear();
-            known.put(pcId, stored);
-        }
-    }
-
-    /**
-     * The database failed a PC's changes: they are merged back under any asked since and tried again
-     * {@link #REVOKE_RETRY} later, without end. Merging keeps them bounded and in order.
-     */
-    private void failed(String pcId, PushChanges owed, RuntimeException e) {
-        owed.failures++;
-        RelayServer.log("push-changes-failed",
-                Map.of("pcId", pcId, "error", e.getClass().getSimpleName(), "attempt", owed.failures));
-        try {
-            timer.schedule(() -> {
-                synchronized (storeLock) {
-                    PushChanges newer = changes.remove(pcId);
-                    if (newer != null) {
-                        if (newer.forgetAll) {
-                            owed.forgetAll = true;
-                            owed.tokens.clear();
-                        }
-                        newer.tokens.forEach(owed::put);
-                    }
-                    changes.put(pcId, owed);
-                    drainSoon();
-                }
-            }, REVOKE_RETRY.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException stopping) {
-            // The relay is stopping: the PC sends an owed forget-push again on its next connection.
-        }
-    }
-
-    /** The PCs whose push changes wait for the store thread; for tests. */
-    int owedRevocations() {
-        synchronized (storeLock) {
-            return changes.size();
-        }
-    }
-
-    /**
-     * A store call that may be dropped ({@code seen}): the PC does it again on its
-     * next connection. Dropped when the same call ({@code key}) is already queued, when {@code pcId} already has
-     * {@link #STORE_PER_PC} droppable calls queued, or when {@link #STORE_QUEUE} are queued in all. So one PC (or its
-     * phones) can fill neither the queue nor another PC's share of it.
-     */
-    private void optional(String event, String pcId, String key, Runnable work) {
-        synchronized (storeLock) {
-            String reason = null;
-            if (queuedKeys.contains(key)) reason = "already queued";
-            else if (queuedOptional >= STORE_QUEUE) reason = "store queue full";
-            else if (queuedPerPc.getOrDefault(pcId, 0) >= STORE_PER_PC) reason = "too many for this PC";
-            if (reason != null) {
-                if (!"already queued".equals(reason)) {
-                    RelayServer.log(event + "-dropped", Map.of("pcId", pcId, "reason", reason));
-                }
-                return;
-            }
-            queuedKeys.add(key);
-            queuedOptional++;
-            queuedPerPc.merge(pcId, 1, Integer::sum);
-        }
-        submit(() -> {
-            synchronized (storeLock) {
-                queuedKeys.remove(key);
-                queuedOptional--;
-                queuedPerPc.computeIfPresent(pcId, (id, n) -> n == 1 ? null : n - 1);
-            }
-            try {
-                work.run();
-            } catch (RuntimeException e) {
-                RelayServer.log(event + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
-            }
+        push(pcId, "forget-push", link::send, () -> {
+            store.removePushTargets(pcId);
+            RelayServer.log("push-forgotten", Map.of("pcId", pcId));
+            return true;
         });
     }
 
     /**
-     * Queues {@code task} on the store thread. The queue holds {@link #STORE_SLOTS}: {@link #optional} keeps its calls
-     * to {@link #STORE_QUEUE} of them, a drain of the revocations takes one at most, and the rest is for
-     * {@link #flushStore}; so only a stopping relay rejects.
+     * A paired phone offers its FCM token for this PC. Refused when blank, over {@value #MAX_PUSH_TOKEN} characters,
+     * or when the PC already has {@value #MAX_PUSH_TARGETS} other tokens (the store checks the cap in the statement).
      */
-    private void submit(Runnable task) {
-        try {
-            storeWork.execute(task);
-        } catch (RejectedExecutionException stopping) {
-            RelayServer.log("store-rejected", Map.of("reason", storeWork.isShutdown() ? "stopping" : "queue full"));
+    void registerPush(PhoneSocket phone, String token) {
+        String pcId = phone.pcId;
+        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) {
+            phone.send(new RelayMessage.PushNack("register-push"));
+            return;
+        }
+        push(pcId, "register-push", phone::send, () -> {
+            if (!store.addPushTarget(pcId, token, MAX_PUSH_TARGETS)) {
+                RelayServer.log("push-register-refused", Map.of("pcId", pcId, "reason", "too many targets"));
+                return false;
+            }
+            RelayServer.log("push-registered", Map.of("pcId", pcId));
+            return true;
+        });
+    }
+
+    /** A paired phone forgot this PC: its token goes for this PC only, never another PC's, never all of them. */
+    void unregisterPush(PhoneSocket phone, String token) {
+        String pcId = phone.pcId;
+        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) {
+            phone.send(new RelayMessage.PushNack("unregister-push"));
+            return;
+        }
+        push(pcId, "unregister-push", phone::send, () -> {
+            store.removePushTarget(pcId, token);
+            RelayServer.log("push-unregistered", Map.of("pcId", pcId));
+            return true;
+        });
+    }
+
+    /** Runs {@code change} on {@code pcId}'s store thread and answers {@code push-ack} or {@code push-nack}. */
+    private void push(String pcId, String of, java.util.function.Consumer<RelayMessage> answer,
+                      java.util.function.BooleanSupplier change) {
+        boolean queued = storeWork.submit(pcId, () -> {
+            boolean done;
+            try {
+                done = change.getAsBoolean();
+            } catch (RuntimeException e) {
+                RelayServer.log(of + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+                done = false;
+            }
+            answer.accept(done ? new RelayMessage.PushAck(of) : new RelayMessage.PushNack(of));
+        });
+        if (!queued) {
+            RelayServer.log(of + "-refused", Map.of("pcId", pcId, "reason", "store queue full"));
+            answer.accept(new RelayMessage.PushNack(of));
         }
     }
 
     /** Waits until every store call asked for before this one has run; for tests. */
     void flushStore() throws InterruptedException {
-        CountDownLatch done = new CountDownLatch(1);
-        storeWork.execute(done::countDown);
-        if (!done.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("the store thread is stuck");
+        storeWork.flush();
     }
 
     /** The PC will not serve this phone: close it, and count it against the phone's address. */
@@ -815,13 +562,21 @@ final class Pairings implements AutoCloseable {
 
     /** On the store thread, so a slow database delays neither a socket nor the timer's deadlines. */
     private void seen(String pcId) {
-        optional("seen", pcId, "seen " + pcId, () -> store.seen(pcId));
+        boolean queued = storeWork.submit(pcId, () -> {
+            try {
+                store.seen(pcId);
+            } catch (RuntimeException e) {
+                RelayServer.log("seen-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+            }
+        });
+        // Skipped only: the PC is marked seen again within the hour, long before the 90-day cleanup.
+        if (!queued) RelayServer.log("seen-skipped", Map.of("pcId", pcId, "reason", "store queue full"));
     }
 
     @Override
     public void close() {
         timer.shutdownNow();
         pacer.shutdownNow();
-        storeWork.shutdownNow();
+        storeWork.close();
     }
 }

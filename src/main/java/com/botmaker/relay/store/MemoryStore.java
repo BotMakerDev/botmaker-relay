@@ -53,6 +53,16 @@ public final class MemoryStore implements Store {
     }
 
     @Override
+    public synchronized boolean addPushTarget(String pcId, String fcmToken, int max) {
+        if (!pcs.containsKey(pcId)) throw new StoreException("Unknown PC", null);
+        Set<String> tokens = pcToTokens.computeIfAbsent(pcId, id -> new LinkedHashSet<>());
+        if (tokens.contains(fcmToken)) return true;
+        if (tokens.size() >= max) return false;
+        tokens.add(fcmToken);
+        return true;
+    }
+
+    @Override
     public synchronized List<String> pushTargets(String pcId) {
         return new ArrayList<>(pcToTokens.getOrDefault(pcId, Set.of()));
     }

@@ -191,32 +191,36 @@ read by the relay.
 | `busy` | relay → phone | | the relay is at a cap; the relay closes |
 | `register-push` | phone → relay | `token` (≤ 4096 chars) | wake this phone for this PC; paired phone sockets only |
 | `unregister-push` | phone → relay | `token` (≤ 4096 chars) | stop waking this phone for this PC only; paired phone sockets only |
+| `push-ack` | relay → sender | `of`: `register-push`, `unregister-push` or `forget-push` | that change is stored |
+| `push-nack` | relay → sender | `of`, as above | that change was not made (relay busy, database failed, or a register over the PC's cap of 10); the sender retries |
 | `hello` | each end of a data pipe, forwarded | `salt` (16 bytes, base64url, no padding) | key salt; one per end |
 
-`unregister-push` is new in the fix wave. An older relay ignores it (unknown type), so a new app against an old relay
-loses nothing but the unregistration; an older app never sends it. The phone sends it when the person forgets a relay
-PC in the app: on a short socket opened for that purpose (hello, token frame, `paired`, `unregister-push`, close). If
-that fails, the app keeps the debt and tries again on later launches until it succeeds, the PC refuses the pairing
-(a token reset already forgot every registration), or the same PC is saved again.
+`unregister-push`, `push-ack` and `push-nack` are new in the fix wave. An older relay ignores `unregister-push`
+(unknown type) and never acks it, so a new app against an old relay keeps the unregistration as a debt; older apps and
+older PCs ignore `push-ack` and `push-nack` (unknown types are dropped on both). The phone sends `unregister-push`
+when the person forgets a relay PC in the app: on a short socket opened for that purpose (hello, token frame,
+`paired`, `unregister-push`, then it waits for `push-ack`, then closes). Without the ack, the app keeps a debt and
+tries again on later launches until it succeeds, the PC refuses the pairing (a token reset already forgot every
+registration), or the same PC is saved again. A debt holds only what that socket needs (relay address, pcId, key,
+pairing token), and is dropped after 7 days or 10 failed attempts, whichever comes first. The PC, on a `push-nack`
+of its `forget-push`, keeps the forget owed and sends it again 30 s later or on its next connection.
 
 Limits every relay socket enforces (also new in the fix wave):
 
 - A text frame over 8 KiB closes the socket with 1009. Binary frames keep the 4 MiB cap.
 - More than a burst of 20 texts, refilled at 10 a second, closes the socket with 1008 `"Too many messages"`.
-- A PC's `forget-push` runs at most once in 10 s per control socket; one asked for sooner runs once, at the end.
 - A phone whose data socket the PC opened must be confirmed (`paired`) within 20 s. Past that the relay closes it with
   1008 `"Not paired in time"` and counts a strike against (`pcId`, the phone's address), like a refusal. The PC's
   bridge gives up sooner on its own: no token frame, or no answer of the local server, within 15 s, and it sends
   `refused`.
-- The relay runs the database calls sockets cause on one thread with a hard-bounded queue, at most 4 connections
-  at once. `seen` calls are capped at 16 queued per PC and 256 in all, a duplicate dropped. Push changes
-  (`forget-push`, `register-push`, `unregister-push`) wait merged in one record per PC: a forget of all its tokens,
-  then per token the last change asked, in order; at most 10 registers (more are dropped: the phone registers again
-  on its next connection). A phone's unregister only ever removes that token, never all: only the PC's
-  `forget-push` does. Past 10 pending unregisters, the one that goes is a token known not to be stored for that PC;
-  while its stored tokens are not known yet, up to 40 wait. A failed record is retried every 30 s. A PC's
-  `forget-push` interval (10 s) is per PC, kept across reconnects. A phone socket's repeated `register-push` of one
-  token is coalesced.
+- Push changes are one idempotent SQL statement each: `forget-push` deletes the PC's rows, `unregister-push`
+  deletes the (PC, token) row only (a phone never removes another token or another PC's rows), `register-push`
+  inserts unless the PC already holds 10 other tokens, checked in the same statement. They run off the socket
+  threads on 4 store threads (a PC always on the same one, so one socket's changes apply in the order sent), each
+  with a queue of 64, on at most 4 database connections. Every change is answered on the socket that sent it:
+  `push-ack`, or `push-nack` when the queue is full, the database fails or times out, or the cap refuses. Nothing
+  is dropped silently and nothing is widened; the texts that ask are limited by the rate above. `seen` uses the same
+  threads and is skipped (logged) when its queue is full.
 
 ### Hosting on the Pi (the homelab repo, not this one)
 

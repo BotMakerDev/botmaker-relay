@@ -103,6 +103,21 @@ class PostgresStoreTest {
     }
 
     @Test
+    void theCappedRegisterRefusesPastTheCapInTheStatement() {
+        String a = Ids.pcId();
+        String b = Ids.pcId();
+        store.addPc(a, Ids.hash("a"));
+        store.addPc(b, Ids.hash("b"));
+        assertTrue(store.addPushTarget(a, "t1", 2));
+        assertTrue(store.addPushTarget(a, "t1", 2), "already held: true, not a second row");
+        assertTrue(store.addPushTarget(a, "t2", 2));
+        assertFalse(store.addPushTarget(a, "t3", 2), "past the cap: refused");
+        assertTrue(store.addPushTarget(a, "t2", 2), "a held token is still true at the cap");
+        assertTrue(store.addPushTarget(b, "t3", 2), "another PC's cap is its own");
+        assertEquals(List.of("t1", "t2"), store.pushTargets(a).stream().sorted().toList());
+    }
+
+    @Test
     void aRoleWithoutCreateOnTheDatabaseStartsOnAnExistingSchema() throws SQLException {
         // The deployed relay's role: the schema is made for it (owned by it), and it has no CREATE on the database
         // (m2 of the final review). It makes its tables itself, at its first start and every start after.

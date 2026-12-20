@@ -537,6 +537,11 @@ class PairingsTest {
         assertTrue(targets.contains("tok-0") && targets.contains("tok-7"), "the first ones are kept: " + targets);
         assertTrue(!targets.contains("tok-9") && !targets.contains("tok-11"), "past the cap: ignored");
         assertTrue(!targets.contains("   ") && !targets.contains("x".repeat(4097)));
+
+        // Every register is answered: 2 invalid and 3 past the cap refused, 11 held (tok-0 twice).
+        java.util.Map<String, Integer> answers = new java.util.HashMap<>();
+        for (int i = 0; i < 16; i++) answers.merge(paired.phone.nextText(), 1, Integer::sum);
+        assertEquals(java.util.Map.of(ACK_REGISTER, 11, NACK_REGISTER, 5), answers);
     }
 
     @Test
@@ -573,213 +578,88 @@ class PairingsTest {
         assertEquals(List.of("tok-a"), store.pushTargets(other), "another PC's registrations stay");
     }
 
-    @Test
-    void forgetPushIsCoalesced() throws Exception {
-        startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
-                Duration.ofSeconds(20), Duration.ofSeconds(1)));
-        Peer control = control(pcId, secret);
-        store.addPushTarget(pcId, "tok-a");
-        control.text(FORGET_PUSH);
-        awaitTrue(() -> store.pushTargets(pcId).isEmpty(), "the first forget-push runs at once");
-
-        store.addPushTarget(pcId, "tok-b");
-        long sent = System.nanoTime();
-        for (int i = 0; i < 5; i++) control.text(FORGET_PUSH);   // inside the interval: one, at its end
-        Thread.sleep(300);
-        server.pairings().flushStore();
-        assertEquals(List.of("tok-b"), store.pushTargets(pcId), "held until the interval ends");
-        awaitTrue(() -> store.pushTargets(pcId).isEmpty(), "the held forget-push ran");
-        assertTrue(System.nanoTime() - sent >= TimeUnit.MILLISECONDS.toNanos(500), "not before the interval");
-        assertEquals(1, control.closed.getCount(), "a few forget-push are no flood");
-    }
+    private static final String ACK_REGISTER = new RelayMessage.PushAck("register-push").json();
+    private static final String ACK_UNREGISTER = new RelayMessage.PushAck("unregister-push").json();
+    private static final String NACK_REGISTER = new RelayMessage.PushNack("register-push").json();
+    private static final String NACK_UNREGISTER = new RelayMessage.PushNack("unregister-push").json();
 
     @Test
-    void repeatedForgetsOfOnePcQueueOneTaskEvenAcrossReconnects() throws Exception {
-        MemoryStore memory = new MemoryStore(clock);
-        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
-        java.util.concurrent.atomic.AtomicInteger forgets = new java.util.concurrent.atomic.AtomicInteger();
-        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
-                (proxy, method, args) -> {
-                    CountDownLatch held = gate.get();
-                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
-                    if (method.getName().equals("removePushTargets")) forgets.incrementAndGet();
-                    return method.invoke(memory, args);
-                });
-        startRelay(slow, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
-                Duration.ofSeconds(20), Duration.ofSeconds(1)));
-        store.addPc(pcId, Ids.hash(secret));
+    void anUnregisterAfterARegisterLeavesNoRow() throws Exception {
         Pair paired = pairedPhone();
-
-        CountDownLatch stuck = new CountDownLatch(1);
-        gate.set(stuck);
-        paired.phone.text(registerPush("hold-the-store-thread"));
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();
-        for (int i = 0; i < 5; i++) paired.control.text(FORGET_PUSH);
-        Thread.sleep(200);
-        Peer again = control(pcId, secret);             // a reconnect does not reset the PC's interval
-        for (int i = 0; i < 5; i++) again.text(FORGET_PUSH);
-        Thread.sleep(200);
-        assertEquals(1, server.pairings().owedRevocations(), "one forget waits for the store thread, not ten");
-
-        gate.set(null);
-        stuck.countDown();
-        server.pairings().flushStore();
-        assertEquals(1, forgets.get(), "the first forget ran once");
-        awaitTrue(() -> forgets.get() == 2, "the held forget runs at the interval's end, once");
-        Thread.sleep(1_300);
-        assertEquals(2, forgets.get(), "ten forget-push, two store calls");
+        paired.phone.text(registerPush("tok-a"));
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-b").json());
+        paired.phone.text(registerPush("tok-b"));       // unregister, then register: kept
+        assertEquals(ACK_REGISTER, paired.phone.nextText(), "answered in the order sent");
+        assertEquals(ACK_UNREGISTER, paired.phone.nextText());
+        assertEquals(ACK_UNREGISTER, paired.phone.nextText());
+        assertEquals(ACK_REGISTER, paired.phone.nextText());
+        assertEquals(List.of("tok-b"), store.pushTargets(pcId));
     }
 
-    @Test
-    void queuedRegisterAndUnregisterOfOneTokenKeepTheirOrder() throws Exception {
-        MemoryStore memory = new MemoryStore(clock);
-        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
-        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
-                (proxy, method, args) -> {
-                    CountDownLatch held = gate.get();
-                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
-                    return method.invoke(memory, args);
-                });
-        startRelay(slow, TEST_TIMING);
-        store.addPc(pcId, Ids.hash(secret));
-        Pair paired = pairedPhone();
-
-        CountDownLatch stuck = new CountDownLatch(1);
-        gate.set(stuck);
-        paired.phone.text(registerPush("hold"));
-        paired.phone.text(registerPush("gone"));        // register, then unregister: gone
-        paired.phone.text(new RelayMessage.UnregisterPush("gone").json());
-        paired.phone.text(new RelayMessage.UnregisterPush("back").json());
-        paired.phone.text(registerPush("back"));        // unregister, then register: kept
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();
-        gate.set(null);
-        stuck.countDown();
-        server.pairings().flushStore();
-        server.pairings().flushStore();
-        assertEquals(java.util.Set.of("hold", "back"), java.util.Set.copyOf(store.pushTargets(pcId)));
-    }
-
-    /** A store whose pushTargets waits while {@code gate} holds a latch. */
+    /** A store whose push-target writes wait while {@code gate} holds a latch. */
     private Store gated(java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate) {
         MemoryStore memory = new MemoryStore(clock);
         return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
                 (proxy, method, args) -> {
                     CountDownLatch held = gate.get();
-                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
+                    if (held != null && method.getName().matches("addPushTarget|removePushTargets?")
+                            && args.length > 1) {
+                        held.await(10, TimeUnit.SECONDS);
+                    }
                     return method.invoke(memory, args);
                 });
     }
 
     @Test
-    void aPhoneRevokesTokensNeverAllEvenPastThePendingCap() throws Exception {
+    void aFullStoreQueueAnswersPushNackNotADrop() throws Exception {
         var gate = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
-        startRelay(gated(gate), TEST_TIMING);
+        startRelay(gated(gate), TEST_TIMING, new Pairings.Caps(Pairings.Caps.SOCKET, 150 * 125_000L, 2));
         store.addPc(pcId, Ids.hash(secret));
-        store.addPushTarget(pcId, "other-phone");
+        store.addPushTarget(pcId, "tok-a");
         Pair paired = pairedPhone();
-        paired.phone.text(registerPush("mine"));
-        awaitTrue(() -> store.pushTargets(pcId).contains("mine"), "registered, and the PC's tokens known");
-        server.pairings().flushStore();
 
         CountDownLatch stuck = new CountDownLatch(1);
         gate.set(stuck);
-        paired.phone.text(new RelayMessage.UnregisterPush("garbage-0").json());   // its drain waits on the store
+        paired.phone.text(registerPush("hold"));        // runs, and waits on the store
         Thread.sleep(100);
-        for (int i = 1; i <= Pairings.MAX_PUSH_TARGETS + 4; i++) {
-            paired.phone.text(new RelayMessage.UnregisterPush("garbage-" + i).json());
-        }
-        paired.phone.text(new RelayMessage.UnregisterPush("mine").json());       // past the cap: still kept
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();
-        gate.set(null);
-        stuck.countDown();
-        server.pairings().flushStore();
-        server.pairings().flushStore();
-        assertEquals(List.of("other-phone"), store.pushTargets(pcId), "only the phone's own token went");
-    }
-
-    @Test
-    void onePcFloodingItsPushChangesLeavesAnotherPcAlone() throws Exception {
-        var gate = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
-        startRelay(gated(gate), TEST_TIMING);
-        store.addPc(pcId, Ids.hash(secret));
-        String otherPc = Ids.pcId();
-        String otherSecret = Ids.secret();
-        store.addPc(otherPc, Ids.hash(otherSecret));
-        Pair flooding = pairedPhone();
-        Pair quiet = pairedPhone(otherPc, otherSecret);
-
-        CountDownLatch stuck = new CountDownLatch(1);
-        gate.set(stuck);
-        for (int i = 0; i < 9; i++) {
-            flooding.phone.text(registerPush("flood-" + i));
-            flooding.phone.text(new RelayMessage.UnregisterPush("flood-x-" + i).json());
-        }
-        flooding.phone.binary(bytes(8));
-        flooding.data.nextBinary();
-        flooding.control.text(FORGET_PUSH);
-        quiet.phone.text(registerPush("quiet-token"));
-        quiet.phone.binary(bytes(8));
-        quiet.data.nextBinary();
-        Thread.sleep(100);
-        assertTrue(server.pairings().owedRevocations() <= 2, "one record per PC");
-        gate.set(null);
-        stuck.countDown();
-        awaitTrue(() -> store.pushTargets(otherPc).equals(List.of("quiet-token")), "the other PC's register ran");
-        server.pairings().flushStore();
-        assertEquals(List.of(), store.pushTargets(pcId), "the forget-push came last for the flooding PC");
-    }
-
-    @Test
-    void aFullStoreQueueStillRevokes() throws Exception {
-        MemoryStore memory = new MemoryStore(clock);
-        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
-        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
-                (proxy, method, args) -> {
-                    CountDownLatch held = gate.get();
-                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
-                    return method.invoke(memory, args);
-                });
-        startRelay(slow, TEST_TIMING);
-        store.addPc(pcId, Ids.hash(secret));
-        store.addPushTarget(pcId, "revoked");
-        Pair paired = pairedPhone();
-
-        // The store thread is stuck on the first register; the PC's share of the queue then fills up.
-        CountDownLatch first = new CountDownLatch(1);
-        gate.set(first);
-        for (int i = 0; i < Pairings.STORE_PER_PC + 3; i++) paired.phone.text(registerPush("tok-" + i));
-        paired.phone.text(new RelayMessage.UnregisterPush("revoked").json());
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();                       // every text above was handled (queued or dropped)
-        gate.set(null);
-        first.countDown();
-        server.pairings().flushStore();
-        List<String> after = store.pushTargets(pcId);
-        assertTrue(!after.contains("revoked"), "the unregister ran past a full queue: " + after);
-        assertTrue(!after.contains("tok-" + (Pairings.STORE_PER_PC + 2)), "past the PC's share: dropped " + after);
-
-        // The same for forget-push behind a full queue.
-        Thread.sleep(2_100);                            // the phone's text rate refills
-        CountDownLatch second = new CountDownLatch(1);
-        gate.set(second);
-        for (int i = 0; i < Pairings.STORE_PER_PC + 3; i++) paired.phone.text(registerPush("again-" + i));
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();
+        paired.phone.text(registerPush("queued-1"));    // the PC's store queue holds two
+        paired.phone.text(registerPush("queued-2"));
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        assertEquals(NACK_UNREGISTER, paired.phone.nextText(), "a full queue is answered, not dropped");
         paired.control.text(FORGET_PUSH);
-        Thread.sleep(200);                              // the control socket's text is handled on its own thread
+        assertEquals(new RelayMessage.PushNack("forget-push").json(), paired.control.nextText());
+
         gate.set(null);
-        second.countDown();
-        awaitTrue(() -> {
-            try {
-                server.pairings().flushStore();
-            } catch (InterruptedException e) {
-                throw new IllegalStateException(e);
-            }
-            return store.pushTargets(pcId).isEmpty();
-        }, "the forget-push ran past a full queue");
+        stuck.countDown();
+        for (int i = 0; i < 3; i++) assertEquals(ACK_REGISTER, paired.phone.nextText());
+        assertTrue(store.pushTargets(pcId).contains("tok-a"), "the refused unregister did nothing; its sender retries");
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        assertEquals(ACK_UNREGISTER, paired.phone.nextText(), "the retry, once there is room");
+        assertTrue(!store.pushTargets(pcId).contains("tok-a"));
+    }
+
+    @Test
+    void aFailingDatabaseAnswersPushNack() throws Exception {
+        MemoryStore memory = new MemoryStore(clock);
+        Store broken = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    if (method.getName().startsWith("removePushTarget")) {
+                        throw new com.botmaker.relay.store.StoreException("down", null);
+                    }
+                    try {
+                        return method.invoke(memory, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        startRelay(broken, TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        Pair paired = pairedPhone();
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        assertEquals(NACK_UNREGISTER, paired.phone.nextText());
+        paired.control.text(FORGET_PUSH);
+        assertEquals(new RelayMessage.PushNack("forget-push").json(), paired.control.nextText());
     }
 
     @Test
@@ -815,7 +695,7 @@ class PairingsTest {
     @Test
     void phoneThePcNeverConfirmsIsClosedAndCounted() throws Exception {
         startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
-                Duration.ofMillis(500), Duration.ofSeconds(10)));
+                Duration.ofMillis(500)));
         Peer control = control(pcId, secret);
         String ip = "203.0.113.20";
         for (int i = 0; i < Pairings.REFUSALS; i++) {
@@ -834,7 +714,7 @@ class PairingsTest {
     @Test
     void pairedPhoneOutlivesThePairingDeadline() throws Exception {
         startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
-                Duration.ofMillis(300), Duration.ofSeconds(10)));
+                Duration.ofMillis(300)));
         Pair paired = pairedPhone();
         Thread.sleep(900);
         byte[] sentinel = bytes(16);

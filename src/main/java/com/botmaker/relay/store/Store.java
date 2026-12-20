@@ -24,6 +24,12 @@ public interface Store {
     /** Registers a phone's FCM token for the PC. One token may be registered for several PCs; a repeat is a no-op. */
     void addPushTarget(String pcId, String fcmToken);
 
+    /**
+     * Registers the token for the PC unless the PC already holds {@code max} other tokens, in one statement. True
+     * when the token is held after it (added now, or already there); false when the cap refused it.
+     */
+    boolean addPushTarget(String pcId, String fcmToken, int max);
+
     /** The FCM tokens registered for the PC. */
     List<String> pushTargets(String pcId);
 
