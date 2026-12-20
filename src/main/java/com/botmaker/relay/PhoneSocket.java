@@ -34,6 +34,9 @@ public final class PhoneSocket extends PipeEnd {
     /** True once the PC confirmed this phone ({@code paired} was sent to it); only then is a push token accepted. */
     volatile boolean paired;
 
+    /** The last push token this socket registered; texts are read one at a time, so only that reader touches it. */
+    private String registered;
+
     /** The frames held until {@link #attach}: {@code String} for a hello, {@code byte[]} for ciphertext; then null. */
     private List<Object> early = new ArrayList<>();
     private long earlyBytes;
@@ -68,12 +71,19 @@ public final class PhoneSocket extends PipeEnd {
     void handleText(String message) {
         // A push token is the relay's business, never forwarded; before paired it is dropped.
         RelayMessage parsed = RelayMessage.parse(message).orElse(null);
+        // A repeat of this socket's last register-push is coalesced here: it would only cost a database call.
         if (parsed instanceof RelayMessage.RegisterPush push) {
-            if (paired) pairings.registerPush(pcId, push.token());
+            if (paired && !push.token().equals(registered)) {
+                registered = push.token();
+                pairings.registerPush(pcId, push.token());
+            }
             return;
         }
         if (parsed instanceof RelayMessage.UnregisterPush gone) {
-            if (paired) pairings.unregisterPush(pcId, gone.token());
+            if (paired) {
+                if (gone.token().equals(registered)) registered = null;
+                pairings.unregisterPush(pcId, gone.token());
+            }
             return;
         }
         synchronized (this) {

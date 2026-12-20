@@ -594,6 +594,56 @@ class PairingsTest {
     }
 
     @Test
+    void aFullStoreQueueStillRevokes() throws Exception {
+        MemoryStore memory = new MemoryStore(clock);
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
+        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    CountDownLatch held = gate.get();
+                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
+                    return method.invoke(memory, args);
+                });
+        startRelay(slow, TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        store.addPushTarget(pcId, "revoked");
+        Pair paired = pairedPhone();
+
+        // The store thread is stuck on the first register; the PC's share of the queue then fills up.
+        CountDownLatch first = new CountDownLatch(1);
+        gate.set(first);
+        for (int i = 0; i < Pairings.STORE_PER_PC + 3; i++) paired.phone.text(registerPush("tok-" + i));
+        paired.phone.text(new RelayMessage.UnregisterPush("revoked").json());
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();                       // every text above was handled (queued or dropped)
+        gate.set(null);
+        first.countDown();
+        server.pairings().flushStore();
+        List<String> after = store.pushTargets(pcId);
+        assertTrue(!after.contains("revoked"), "the unregister ran past a full queue: " + after);
+        assertTrue(!after.contains("tok-" + (Pairings.STORE_PER_PC + 2)), "past the PC's share: dropped " + after);
+
+        // The same for forget-push behind a full queue.
+        Thread.sleep(2_100);                            // the phone's text rate refills
+        CountDownLatch second = new CountDownLatch(1);
+        gate.set(second);
+        for (int i = 0; i < Pairings.STORE_PER_PC + 3; i++) paired.phone.text(registerPush("again-" + i));
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        paired.control.text(FORGET_PUSH);
+        Thread.sleep(200);                              // the control socket's text is handled on its own thread
+        gate.set(null);
+        second.countDown();
+        awaitTrue(() -> {
+            try {
+                server.pairings().flushStore();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            return store.pushTargets(pcId).isEmpty();
+        }, "the forget-push ran past a full queue");
+    }
+
+    @Test
     void phoneUnregistersItsTokenForThisPcOnly() throws Exception {
         String other = Ids.pcId();
         store.addPc(other, Ids.hash(Ids.secret()));

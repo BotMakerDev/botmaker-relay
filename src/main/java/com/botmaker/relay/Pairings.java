@@ -51,8 +51,13 @@ final class Pairings implements AutoCloseable {
     static final int MAX_MESSAGE = 4 * 1024 * 1024;
     /** A text frame's cap on every socket: relay messages are small (the largest, a push token, is 4096 characters). */
     static final int MAX_TEXT = 8 * 1024;
-    /** Database calls asked for by sockets that may wait; past this many, a call is dropped and logged. */
+    /** Droppable database calls (seen, register-push) queued in all; past this many, one is dropped and logged. */
     static final int STORE_QUEUE = 256;
+    /** Droppable database calls queued for one PC and its phones, at most. */
+    static final int STORE_PER_PC = 16;
+    /** A revocation (forget-push, unregister-push) the database failed is tried this many times in all. */
+    static final int REVOKE_TRIES = 5;
+    static final Duration REVOKE_RETRY = Duration.ofSeconds(30);
     static final int PHONES_PER_MINUTE = 30;
     static final int MAX_PUSH_TARGETS = 10;
     static final int MAX_PUSH_TOKEN = 4096;
@@ -122,6 +127,11 @@ final class Pairings implements AutoCloseable {
      * queue: a flood waits here or is dropped, never holds Jetty threads, and never opens many connections.
      */
     private final ThreadPoolExecutor storeWork;
+    private final Object storeLock = new Object();
+    // Guarded by storeLock: what waits on the store thread.
+    private final java.util.Set<String> queuedKeys = new java.util.HashSet<>();
+    private final Map<String, Integer> queuedPerPc = new HashMap<>();
+    private int queuedOptional;
 
     // Guarded by this.
     private final Map<String, PcLink> links = new HashMap<>();
@@ -149,7 +159,7 @@ final class Pairings implements AutoCloseable {
             return thread;
         });
         this.storeWork = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(STORE_QUEUE), task -> {
+                new LinkedBlockingQueue<>(), task -> {
                     Thread thread = new Thread(task, "relay-store");
                     thread.setDaemon(true);
                     return thread;
@@ -281,7 +291,7 @@ final class Pairings implements AutoCloseable {
             }
         }
         if (wait <= 0) {
-            background("push-forget", link.pcId, () -> forgetNow(link.pcId));
+            revocation("push-forget", link.pcId, () -> forgetNow(link.pcId));
             return;
         }
         try {
@@ -290,7 +300,7 @@ final class Pairings implements AutoCloseable {
                     link.forgetPending = false;
                     link.lastForgetNanos = System.nanoTime();
                 }
-                background("push-forget", link.pcId, () -> forgetNow(link.pcId));
+                revocation("push-forget", link.pcId, () -> forgetNow(link.pcId));
             }, wait, TimeUnit.NANOSECONDS);
         } catch (RejectedExecutionException stopping) {
             // The relay is stopping: the PC sends its owed forget-push again on its next connection.
@@ -310,7 +320,7 @@ final class Pairings implements AutoCloseable {
      */
     void registerPush(String pcId, String token) {
         if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
-        background("push-register", pcId, () -> {
+        optional("push-register", pcId, "register " + pcId + " " + token, () -> {
             synchronized (pushLock) {
                 List<String> known = store.pushTargets(pcId);
                 if (known.contains(token)) return;
@@ -327,7 +337,7 @@ final class Pairings implements AutoCloseable {
     /** A paired phone forgot this PC: drop its token for this PC only. Runs on the store thread. */
     void unregisterPush(String pcId, String token) {
         if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
-        background("push-unregister", pcId, () -> {
+        revocation("push-unregister", pcId, () -> {
             synchronized (pushLock) {
                 store.removePushTarget(pcId, token);
             }
@@ -336,20 +346,79 @@ final class Pairings implements AutoCloseable {
     }
 
     /**
-     * Runs {@code work} on the store thread. A full queue drops it, and a failure is logged with its class only: the
-     * PC or phone asks again on its next connection.
+     * A store call that may be dropped ({@code seen}, {@code register-push}): the PC or phone does it again on its
+     * next connection. Dropped when the same call ({@code key}) is already queued, when {@code pcId} already has
+     * {@link #STORE_PER_PC} droppable calls queued, or when {@link #STORE_QUEUE} are queued in all. So one PC (or its
+     * phones) can fill neither the queue nor another PC's share of it.
      */
-    private void background(String event, String pcId, Runnable work) {
-        try {
-            storeWork.execute(() -> {
-                try {
-                    work.run();
-                } catch (RuntimeException e) {
-                    RelayServer.log(event + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+    private void optional(String event, String pcId, String key, Runnable work) {
+        synchronized (storeLock) {
+            String reason = null;
+            if (queuedKeys.contains(key)) reason = "already queued";
+            else if (queuedOptional >= STORE_QUEUE) reason = "store queue full";
+            else if (queuedPerPc.getOrDefault(pcId, 0) >= STORE_PER_PC) reason = "too many for this PC";
+            if (reason != null) {
+                if (!"already queued".equals(reason)) {
+                    RelayServer.log(event + "-dropped", Map.of("pcId", pcId, "reason", reason));
                 }
-            });
-        } catch (RejectedExecutionException full) {
-            RelayServer.log(event + "-dropped", Map.of("pcId", pcId, "reason", "store queue full"));
+                return;
+            }
+            queuedKeys.add(key);
+            queuedOptional++;
+            queuedPerPc.merge(pcId, 1, Integer::sum);
+        }
+        submit(() -> {
+            synchronized (storeLock) {
+                queuedKeys.remove(key);
+                queuedOptional--;
+                queuedPerPc.computeIfPresent(pcId, (id, n) -> n == 1 ? null : n - 1);
+            }
+            try {
+                work.run();
+            } catch (RuntimeException e) {
+                RelayServer.log(event + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+            }
+        });
+    }
+
+    /**
+     * A store call that revokes a push registration ({@code forget-push}, {@code unregister-push}): never dropped, so a
+     * flood cannot keep a revoked phone woken. It skips the caps of {@link #optional} (the store thread's own queue is
+     * unbounded); what bounds it is upstream: a PC's forget-push is coalesced to one per {@link Timing#forgetEvery},
+     * and a phone's unregisters are paired-only and rate-limited ({@link MessageRate}). It is not deduplicated, so the
+     * order of a register and an unregister of one token is kept; for the same reason a register-push queued before it
+     * no longer hides a later duplicate. A database failure is tried again, {@link #REVOKE_TRIES} times in all,
+     * {@link #REVOKE_RETRY} apart.
+     */
+    private void revocation(String event, String pcId, Runnable work) {
+        synchronized (storeLock) {
+            String registers = "register " + pcId + " ";
+            queuedKeys.removeIf(k -> k.startsWith(registers));
+        }
+        submit(() -> runRevocation(event, pcId, work, 1));
+    }
+
+    private void runRevocation(String event, String pcId, Runnable work, int attempt) {
+        try {
+            work.run();
+        } catch (RuntimeException e) {
+            RelayServer.log(event + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName(),
+                    "attempt", attempt));
+            if (attempt >= REVOKE_TRIES) return;
+            try {
+                timer.schedule(() -> submit(() -> runRevocation(event, pcId, work, attempt + 1)),
+                        REVOKE_RETRY.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException stopping) {
+                // The relay is stopping: the PC sends an owed forget-push again on its next connection.
+            }
+        }
+    }
+
+    private void submit(Runnable task) {
+        try {
+            storeWork.execute(task);
+        } catch (RejectedExecutionException stopping) {
+            // Only once the relay is stopping: the queue itself has no bound.
         }
     }
 
@@ -581,7 +650,7 @@ final class Pairings implements AutoCloseable {
 
     /** On the store thread, so a slow database delays neither a socket nor the timer's deadlines. */
     private void seen(String pcId) {
-        background("seen", pcId, () -> store.seen(pcId));
+        optional("seen", pcId, "seen " + pcId, () -> store.seen(pcId));
     }
 
     @Override

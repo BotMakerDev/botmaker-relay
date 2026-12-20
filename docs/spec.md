@@ -208,7 +208,10 @@ Limits every relay socket enforces (also new in the fix wave):
   1008 `"Not paired in time"` and counts a strike against (`pcId`, the phone's address), like a refusal. The PC's
   bridge gives up sooner on its own: no token frame, or no answer of the local server, within 15 s, and it sends
   `refused`.
-- The relay runs the database calls sockets cause on one thread with a bounded queue, at most 4 connections at once.
+- The relay runs the database calls sockets cause on one thread, at most 4 connections at once. Calls that may be
+  lost (`seen`, `register-push`) are capped at 16 queued per PC and 256 in all, a duplicate dropped. Revocations
+  (`forget-push`, `unregister-push`) are never dropped (and a failed one is tried again, 5 times, 30 s apart):
+  a flood cannot keep a revoked phone woken. A phone socket's repeated `register-push` of one token is coalesced.
 
 ### Hosting on the Pi (the homelab repo, not this one)
 
