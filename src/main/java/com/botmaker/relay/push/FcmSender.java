@@ -126,10 +126,10 @@ public final class FcmSender implements PushSender {
     }
 
     /**
-     * True only when FCM itself says this token is dead: an error with errorCode {@code UNREGISTERED}; a 404 whose
-     * error status is {@code NOT_FOUND}; or a 400 with errorCode {@code INVALID_ARGUMENT} that points at
-     * {@code message.token} (a field violation or the message). A bare 404 (a wrong base URL, a proxy) or any other
-     * body says nothing about the token.
+     * True only when FCM itself says this token is dead: an error with errorCode {@code UNREGISTERED}, or a 400 with
+     * errorCode {@code INVALID_ARGUMENT} that points at {@code message.token} (a field violation or the message).
+     * A 404 alone, even with FCM's {@code NOT_FOUND} (a wrong project id answers that), or any other body says
+     * nothing about the token.
      */
     private static boolean tokenIsDead(int status, String body) {
         JsonNode error;
@@ -140,7 +140,6 @@ public final class FcmSender implements PushSender {
         }
         if (!error.isObject()) return false;
         if (hasErrorCode(error, "UNREGISTERED")) return true;
-        if (status == 404) return "NOT_FOUND".equals(error.path("status").asText());
         return status == 400 && hasErrorCode(error, "INVALID_ARGUMENT") && pointsAtToken(error);
     }
 

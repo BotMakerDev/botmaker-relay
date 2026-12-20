@@ -168,7 +168,7 @@ class FcmSenderTest {
 
         fcmStatus.set(404);
         fcmBody.set("{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}");
-        assertEquals(Result.GONE, sender.send("t"));
+        assertEquals(Result.FAILED, sender.send("t"), "404 alone is not a verdict");
 
         fcmStatus.set(400);
         fcmBody.set("""
@@ -199,7 +199,17 @@ class FcmSenderTest {
         assertEquals(Result.FAILED, sender.send("t"));
         fcmBody.set("{\"error\":{\"code\":404,\"status\":\"SOMETHING_ELSE\"}}");
         assertEquals(Result.FAILED, sender.send("t"));
-        fcmBody.set("{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}");
+    }
+
+    @Test
+    void notFoundWithoutUnregisteredIsFailed() {
+        // A wrong project id also answers 404 NOT_FOUND in FCM's own error shape: not a verdict on the token.
+        fcmStatus.set(404);
+        fcmBody.set("{\"error\":{\"code\":404,\"message\":\"Requested entity was not found.\",\"status\":\"NOT_FOUND\"}}");
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set(errorWith("NOT_FOUND", "SOMETHING_ELSE", ""));
+        assertEquals(Result.FAILED, sender.send("t"));
+        fcmBody.set(errorWith("NOT_FOUND", "UNREGISTERED", ""));
         assertEquals(Result.GONE, sender.send("t"));
     }
 
