@@ -28,11 +28,6 @@ public final class PcLink implements Session.Listener.AutoDemanding {
     /** This PC's phones, waiting or paired. Guarded by the lock of {@link Pairings}. */
     final Set<PhoneSocket> phones = new HashSet<>();
 
-    /** The {@code forget-push} coalescing of {@link Pairings#forgetPush}; guarded by the lock of {@link Pairings}. */
-    boolean forgotOnce;
-    long lastForgetNanos;
-    boolean forgetPending;
-
     PcLink(Pairings pairings, String pcId) {
         this.pairings = pairings;
         this.pcId = pcId;

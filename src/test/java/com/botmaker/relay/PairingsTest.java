@@ -594,6 +594,74 @@ class PairingsTest {
     }
 
     @Test
+    void repeatedForgetsOfOnePcQueueOneTaskEvenAcrossReconnects() throws Exception {
+        MemoryStore memory = new MemoryStore(clock);
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger forgets = new java.util.concurrent.atomic.AtomicInteger();
+        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    CountDownLatch held = gate.get();
+                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
+                    if (method.getName().equals("removePushTargets")) forgets.incrementAndGet();
+                    return method.invoke(memory, args);
+                });
+        startRelay(slow, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
+                Duration.ofSeconds(20), Duration.ofSeconds(1)));
+        store.addPc(pcId, Ids.hash(secret));
+        Pair paired = pairedPhone();
+
+        CountDownLatch stuck = new CountDownLatch(1);
+        gate.set(stuck);
+        paired.phone.text(registerPush("hold-the-store-thread"));
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        for (int i = 0; i < 5; i++) paired.control.text(FORGET_PUSH);
+        Thread.sleep(200);
+        Peer again = control(pcId, secret);             // a reconnect does not reset the PC's interval
+        for (int i = 0; i < 5; i++) again.text(FORGET_PUSH);
+        Thread.sleep(200);
+        assertEquals(1, server.pairings().owedRevocations(), "one forget waits for the store thread, not ten");
+
+        gate.set(null);
+        stuck.countDown();
+        server.pairings().flushStore();
+        assertEquals(1, forgets.get(), "the first forget ran once");
+        awaitTrue(() -> forgets.get() == 2, "the held forget runs at the interval's end, once");
+        Thread.sleep(1_300);
+        assertEquals(2, forgets.get(), "ten forget-push, two store calls");
+    }
+
+    @Test
+    void queuedRegisterAndUnregisterOfOneTokenKeepTheirOrder() throws Exception {
+        MemoryStore memory = new MemoryStore(clock);
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
+        Store slow = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    CountDownLatch held = gate.get();
+                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
+                    return method.invoke(memory, args);
+                });
+        startRelay(slow, TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        Pair paired = pairedPhone();
+
+        CountDownLatch stuck = new CountDownLatch(1);
+        gate.set(stuck);
+        paired.phone.text(registerPush("hold"));
+        paired.phone.text(registerPush("gone"));        // register, then unregister: gone
+        paired.phone.text(new RelayMessage.UnregisterPush("gone").json());
+        paired.phone.text(new RelayMessage.UnregisterPush("back").json());
+        paired.phone.text(registerPush("back"));        // unregister, then register: kept
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        gate.set(null);
+        stuck.countDown();
+        server.pairings().flushStore();
+        server.pairings().flushStore();
+        assertEquals(java.util.Set.of("hold", "back"), java.util.Set.copyOf(store.pushTargets(pcId)));
+    }
+
+    @Test
     void aFullStoreQueueStillRevokes() throws Exception {
         MemoryStore memory = new MemoryStore(clock);
         java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate = new java.util.concurrent.atomic.AtomicReference<>();
