@@ -30,7 +30,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -414,6 +417,36 @@ class AccountSocketTest {
         for (Phone quiet : List.of(bystander, other)) {
             quiet.peer.text(msg("devices"));
             assertEquals("devices", type(quiet.peer.nextText()), "nothing came before the sentinel");
+        }
+    }
+
+    @Test
+    void approvedJoinLogsEventsWithoutAccountCredentialsOrPairingData() throws Exception {
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        String idToken = token("uid-a", clock.instant().plus(Duration.ofHours(1)));
+        String sealed = b64(bytes(120));
+        try (PrintStream output = new PrintStream(captured, true, StandardCharsets.UTF_8)) {
+            System.setOut(output);
+            Pc pc = pc("uid-a", "Desk");
+            Phone approver = device("uid-a", "approver");
+            store.approve(pc.id, approver.id);
+            Phone joiner = device("uid-a", "joiner");
+            joiner.peer.text(msg("token", "idToken", idToken));
+            roundTrip(joiner.peer);
+            String requestId = join(joiner, pc, approver);
+            openAndReveal(approver.peer, requestId, joiner.peer);
+            approver.peer.text(msg("approve", "requestId", requestId, "sealed", sealed));
+            assertEquals(sealed, node(joiner.peer.nextText()).path("sealed").asText());
+            roundTrip(approver.peer);
+
+            String log = captured.toString(StandardCharsets.UTF_8);
+            assertTrue(log.contains("join-approved"), "expected an approval event in the captured log");
+            assertFalse(log.contains(idToken), "logged a Firebase ID token");
+            assertFalse(log.contains(b64(approver.pub)) || log.contains(b64(joiner.pub)), "logged a device key");
+            assertFalse(log.contains(sealed), "logged a sealed pairing");
+        } finally {
+            System.setOut(original);
         }
     }
 
