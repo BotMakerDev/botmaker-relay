@@ -35,7 +35,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * The relay's one embedded Jetty instance. It binds {@code 127.0.0.1} only: the public side is a reverse proxy
  * (Cloudflare Tunnel, Caddy) on the same machine. It answers {@code GET /health} and {@code POST /relay/register},
- * and upgrades the PC and phone sockets ({@link Pairings}). A daily task deletes the PCs unseen for 90 days.
+ * and upgrades the PC and phone sockets ({@link Pairings}); {@code /p/*} is the Pilot web app ({@link WebApp}). A daily task deletes the PCs unseen for 90 days.
  */
 public final class RelayServer implements AutoCloseable {
 
@@ -105,6 +105,8 @@ public final class RelayServer implements AutoCloseable {
     /** Starts listening on {@code config.port()}; port 0 picks a free one, which {@link #port()} then reports. */
     public synchronized void start() throws Exception {
         if (server != null) return;
+        WebApp web = new WebApp(config.webDir());
+        if (!web.enabled()) log("web-disabled", Map.of("reason", "RELAY_WEB_DIR is not set"));
         Server built = new Server();
         ServerConnector bound = new ServerConnector(built);
         bound.setHost(HOST);
@@ -114,7 +116,7 @@ public final class RelayServer implements AutoCloseable {
         Waker waker = new Waker(store, push, clock, pushExecutor == null ? ownPool : pushExecutor);
         Pairings made = new Pairings(store, waker, clock, timing, caps, config.trustedProxy());
         WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, made::configure);
-        sockets.setHandler(new Router());
+        sockets.setHandler(new Router(web));
         built.setHandler(sockets);
         try {
             built.start();
@@ -208,10 +210,18 @@ public final class RelayServer implements AutoCloseable {
 
     /** Routes by path; anything unknown is a 404. */
     private final class Router extends Handler.Abstract {
+        private final WebApp web;
+
+        Router(WebApp web) {
+            this.web = web;
+        }
+
         @Override
         public boolean handle(Request request, Response response, Callback callback) {
             String path = request.getHttpURI().getPath();
-            if ("/relay/register".equals(path)) {
+            if (WebApp.owns(path)) {
+                web.handle(request, response, callback);
+            } else if ("/relay/register".equals(path)) {
                 register.handle(request, response, callback);
             } else if ("GET".equals(request.getMethod()) && "/health".equals(path)) {
                 response.setStatus(HttpStatus.OK_200);

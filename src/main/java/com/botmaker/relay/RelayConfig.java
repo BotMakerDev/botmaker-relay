@@ -18,9 +18,17 @@ import java.util.Map;
  * @param totalMbit            the cap on all data sockets together, in Mbit/s ({@code RELAY_TOTAL_MBIT}, 150)
  * @param trustedProxy         the one address whose forwarded-client header is believed ({@code RELAY_TRUSTED_PROXY},
  *                             127.0.0.1)
+ * @param webDir               the directory holding the Pilot web build ({@code RELAY_WEB_DIR}), or null: {@code /p/*}
+ *                             answers 404
  */
 public record RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
-                          Path fcmKeyFile, int totalMbit, String trustedProxy) {
+                          Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir) {
+
+    /** A configuration with no web app. */
+    public RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
+                       Path fcmKeyFile, int totalMbit, String trustedProxy) {
+        this(port, databaseUrl, databaseUser, databasePasswordFile, fcmKeyFile, totalMbit, trustedProxy, null);
+    }
 
     static final int DEFAULT_PORT = 8095;
     static final int DEFAULT_TOTAL_MBIT = 150;
@@ -38,6 +46,7 @@ public record RelayConfig(int port, String databaseUrl, String databaseUser, Pat
         }
         String fcmKeyFile = optional(env, "RELAY_FCM_KEY_FILE");
         String trustedProxy = optional(env, "RELAY_TRUSTED_PROXY");
+        String webDir = optional(env, "RELAY_WEB_DIR");
         return new RelayConfig(
                 port,
                 required(env, "RELAY_DB_URL"),
@@ -45,7 +54,8 @@ public record RelayConfig(int port, String databaseUrl, String databaseUser, Pat
                 Path.of(required(env, "RELAY_DB_PASSWORD_FILE")),
                 fcmKeyFile == null ? null : Path.of(fcmKeyFile),
                 totalMbit,
-                trustedProxy == null ? DEFAULT_TRUSTED_PROXY : trustedProxy);
+                trustedProxy == null ? DEFAULT_TRUSTED_PROXY : trustedProxy,
+                webDir == null ? null : Path.of(webDir));
     }
 
     private static String optional(Map<String, String> env, String name) {
