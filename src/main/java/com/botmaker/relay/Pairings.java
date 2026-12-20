@@ -19,16 +19,24 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
  * Who is connected to whom. Each {@code pcId} has at most one {@link PcLink} (its control socket) and up to
  * {@link #MAX_PHONES} {@link PhoneSocket}s; each phone gets a {@code connId} (128 random bits) and is held until the PC
- * opens the {@link DataSocket} for it, or {@link Timing#dataWait} passes.
+ * opens the {@link DataSocket} for it, or {@link Timing#dataWait} passes. Once the data socket is open the PC has
+ * {@link Timing#pairWait} to confirm the phone ({@code paired}); a phone it never confirms is closed and counted as a
+ * refusal, so sockets that only ping cannot hold a PC's slots.
+ *
+ * <p>Every socket's texts are capped at {@link #MAX_TEXT} bytes and {@link MessageRate}; the database calls sockets
+ * cause run on one store thread with a bounded queue.
  *
  * <p>It also holds the bandwidth caps: each {@link DataSocket} has its own bucket for what the PC sends to its phone,
  * and one shared bucket covers them all. A phone arriving while the shared one carried 90 % of its cap over the
@@ -41,6 +49,10 @@ final class Pairings implements AutoCloseable {
 
     static final int MAX_PHONES = 4;
     static final int MAX_MESSAGE = 4 * 1024 * 1024;
+    /** A text frame's cap on every socket: relay messages are small (the largest, a push token, is 4096 characters). */
+    static final int MAX_TEXT = 8 * 1024;
+    /** Database calls asked for by sockets that may wait; past this many, a call is dropped and logged. */
+    static final int STORE_QUEUE = 256;
     static final int PHONES_PER_MINUTE = 30;
     static final int MAX_PUSH_TARGETS = 10;
     static final int MAX_PUSH_TOKEN = 4096;
@@ -58,10 +70,25 @@ final class Pairings implements AutoCloseable {
      * @param dataWait  how long a phone waits for the PC's data socket (10 s)
      * @param idle      how long a socket may stay silent before it is closed; a ping counts (120 s)
      * @param seenEvery how often a connected PC is marked seen, so the 90-day cleanup keeps it (1 h)
+     * @param pairWait  how long a phone whose data socket is open may stay without the PC's {@code paired} (20 s);
+     *                  past it the phone is closed with 1008 and counted as a refusal, so sockets that never pair
+     *                  cannot hold a PC's {@link #MAX_PHONES} slots
+     * @param forgetEvery a PC's {@code forget-push} runs at most once in this (10 s); one asked for sooner runs at
+     *                    its end, once
      */
-    record Timing(Duration dataWait, Duration idle, Duration seenEvery) {
+    record Timing(Duration dataWait, Duration idle, Duration seenEvery, Duration pairWait, Duration forgetEvery) {
+        static final Duration PAIR_WAIT = Duration.ofSeconds(20);
+        static final Duration FORGET_EVERY = Duration.ofSeconds(10);
         static final Timing DEFAULT = new Timing(Duration.ofSeconds(10), Duration.ofSeconds(120), Duration.ofHours(1));
+
+        /** With the default {@link #PAIR_WAIT} and {@link #FORGET_EVERY}. */
+        Timing(Duration dataWait, Duration idle, Duration seenEvery) {
+            this(dataWait, idle, seenEvery, PAIR_WAIT, FORGET_EVERY);
+        }
     }
+
+    /** The close reason of a phone the PC did not confirm in {@link Timing#pairWait}. */
+    static final String NOT_PAIRED = "Not paired in time";
 
     /**
      * The bandwidth caps, in bytes a second, on what PCs send to phones.
@@ -90,6 +117,11 @@ final class Pairings implements AutoCloseable {
     // The delays are real waits, so the throttles run on System.nanoTime (monotonic), not the clock tests move by hand.
     private final Throttle total;
     private final ScheduledExecutorService pacer;
+    /**
+     * One thread for the database calls sockets ask for (seen, register, unregister and forget push), with a bounded
+     * queue: a flood waits here or is dropped, never holds Jetty threads, and never opens many connections.
+     */
+    private final ThreadPoolExecutor storeWork;
 
     // Guarded by this.
     private final Map<String, PcLink> links = new HashMap<>();
@@ -116,6 +148,12 @@ final class Pairings implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        this.storeWork = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(STORE_QUEUE), task -> {
+                    Thread thread = new Thread(task, "relay-store");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         long every = timing.seenEvery().toMillis();
         timer.scheduleAtFixedRate(this::tick, every, every, TimeUnit.MILLISECONDS);
     }
@@ -205,14 +243,18 @@ final class Pairings implements AutoCloseable {
         closeAll(orphans, "The PC left");
     }
 
-    /** The PC confirmed the phone's key: tell the phone. A {@code connId} not of this PC is ignored. */
+    /**
+     * The PC confirmed the phone's key: tell the phone, and end its pairing deadline. A {@code connId} not of this PC
+     * is ignored.
+     */
     void paired(PcLink link, String connId) {
         PhoneSocket phone;
         synchronized (this) {
             phone = phones.get(connId);
             if (phone == null || phone.link != link) return;
+            if (phone.data != null) phone.timeout.cancel(false);
+            phone.paired = true;
         }
-        phone.paired = true;
         phone.sendText(new RelayMessage.Paired("").json());
     }
 
@@ -221,25 +263,54 @@ final class Pairings implements AutoCloseable {
         waker.wake(link.pcId);
     }
 
-    /** The PC reset its token: forget every push registration it has. */
+    /**
+     * The PC reset its token: forget every push registration it has. At most once per {@link Timing#forgetEvery} per
+     * control socket; one asked for sooner is kept (once, however many came) and runs when the interval ends.
+     */
     void forgetPush(PcLink link) {
-        try {
-            synchronized (pushLock) {
-                store.removePushTargets(link.pcId);
+        long wait;
+        synchronized (this) {
+            if (link.forgetPending) return;
+            long now = System.nanoTime();
+            wait = link.forgotOnce ? timing.forgetEvery().toNanos() - (now - link.lastForgetNanos) : 0;
+            if (wait > 0) {
+                link.forgetPending = true;
+            } else {
+                link.forgotOnce = true;
+                link.lastForgetNanos = now;
             }
-            RelayServer.log("push-forgotten", Map.of("pcId", link.pcId));
-        } catch (RuntimeException e) {
-            RelayServer.log("push-forget-failed", Map.of("pcId", link.pcId, "error", e.getClass().getSimpleName()));
         }
+        if (wait <= 0) {
+            background("push-forget", link.pcId, () -> forgetNow(link.pcId));
+            return;
+        }
+        try {
+            timer.schedule(() -> {
+                synchronized (this) {
+                    link.forgetPending = false;
+                    link.lastForgetNanos = System.nanoTime();
+                }
+                background("push-forget", link.pcId, () -> forgetNow(link.pcId));
+            }, wait, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The relay is stopping: the PC sends its owed forget-push again on its next connection.
+        }
+    }
+
+    private void forgetNow(String pcId) {
+        synchronized (pushLock) {
+            store.removePushTargets(pcId);
+        }
+        RelayServer.log("push-forgotten", Map.of("pcId", pcId));
     }
 
     /**
      * A paired phone offers its FCM token. Ignored when blank or over {@value #MAX_PUSH_TOKEN} characters, when the PC
-     * already has {@value #MAX_PUSH_TARGETS} tokens, and when the token is already there.
+     * already has {@value #MAX_PUSH_TARGETS} tokens, and when the token is already there. Runs on the store thread.
      */
     void registerPush(String pcId, String token) {
         if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
-        try {
+        background("push-register", pcId, () -> {
             synchronized (pushLock) {
                 List<String> known = store.pushTargets(pcId);
                 if (known.contains(token)) return;
@@ -250,9 +321,43 @@ final class Pairings implements AutoCloseable {
                 store.addPushTarget(pcId, token);
             }
             RelayServer.log("push-registered", Map.of("pcId", pcId));
-        } catch (RuntimeException e) {
-            RelayServer.log("push-register-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+        });
+    }
+
+    /** A paired phone forgot this PC: drop its token for this PC only. Runs on the store thread. */
+    void unregisterPush(String pcId, String token) {
+        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
+        background("push-unregister", pcId, () -> {
+            synchronized (pushLock) {
+                store.removePushTarget(pcId, token);
+            }
+            RelayServer.log("push-unregistered", Map.of("pcId", pcId));
+        });
+    }
+
+    /**
+     * Runs {@code work} on the store thread. A full queue drops it, and a failure is logged with its class only: the
+     * PC or phone asks again on its next connection.
+     */
+    private void background(String event, String pcId, Runnable work) {
+        try {
+            storeWork.execute(() -> {
+                try {
+                    work.run();
+                } catch (RuntimeException e) {
+                    RelayServer.log(event + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            RelayServer.log(event + "-dropped", Map.of("pcId", pcId, "reason", "store queue full"));
         }
+    }
+
+    /** Waits until every store call asked for before this one has run; for tests. */
+    void flushStore() throws InterruptedException {
+        CountDownLatch done = new CountDownLatch(1);
+        storeWork.execute(done::countDown);
+        if (!done.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("the store thread is stuck");
     }
 
     /** The PC will not serve this phone: close it, and count it against the phone's address. */
@@ -306,6 +411,12 @@ final class Pairings implements AutoCloseable {
             if (phone != null && phone.pcId.equals(data.pcId) && phone.data == null) {
                 phone.data = data;
                 phone.timeout.cancel(false);
+                // From here the PC has the phone's frames; it must confirm it (paired) in time or the slot comes free.
+                if (!phone.paired) {
+                    PhoneSocket waiting = phone;
+                    phone.timeout = timer.schedule(() -> unpaired(waiting), timing.pairWait().toMillis(),
+                            TimeUnit.MILLISECONDS);
+                }
                 data.phone = phone;
                 data.setPeer(phone);
             } else {
@@ -341,6 +452,20 @@ final class Pairings implements AutoCloseable {
             forget(phone);
         }
         phone.close(StatusCode.NORMAL, "The PC did not answer");
+    }
+
+    /**
+     * The PC held the phone's data socket for {@link Timing#pairWait} without confirming it: close the phone (1008), and
+     * count it against the phone's address for this PC, as a refusal. Its data socket follows ({@link #closed}).
+     */
+    private void unpaired(PhoneSocket phone) {
+        synchronized (this) {
+            if (phone.paired || phones.get(phone.connId) != phone) return;
+            strike(phone.pcId, phone.ip);
+            forget(phone);
+        }
+        RelayServer.log("phone-unpaired", Map.of("pcId", phone.pcId));
+        phone.close(StatusCode.POLICY_VIOLATION, NOT_PAIRED);
     }
 
     /** Under the lock: drops the phone from the maps. */
@@ -454,17 +579,15 @@ final class Pairings implements AutoCloseable {
         connected.forEach(this::seen);
     }
 
+    /** On the store thread, so a slow database delays neither a socket nor the timer's deadlines. */
     private void seen(String pcId) {
-        try {
-            store.seen(pcId);
-        } catch (RuntimeException e) {
-            RelayServer.log("seen-failed", Map.of("error", e.getClass().getSimpleName()));
-        }
+        background("seen", pcId, () -> store.seen(pcId));
     }
 
     @Override
     public void close() {
         timer.shutdownNow();
         pacer.shutdownNow();
+        storeWork.shutdownNow();
     }
 }

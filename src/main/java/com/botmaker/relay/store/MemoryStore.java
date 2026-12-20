@@ -63,6 +63,12 @@ public final class MemoryStore implements Store {
     }
 
     @Override
+    public synchronized void removePushTarget(String pcId, String fcmToken) {
+        Set<String> tokens = pcToTokens.get(pcId);
+        if (tokens != null) tokens.remove(fcmToken);
+    }
+
+    @Override
     public synchronized void removePushTargets(String pcId) {
         pcToTokens.remove(pcId);
     }

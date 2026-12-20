@@ -51,6 +51,9 @@ class RelayMessageTest {
         assertEquals("{\"type\":\"forget-push\",\"v\":1}", new RelayMessage.ForgetPush().json());
         assertEquals("{\"type\":\"paired\",\"v\":1,\"connId\":\"x\"}", new RelayMessage.Paired("x").json());
         assertEquals("{\"type\":\"register-push\",\"v\":1,\"token\":\"a\\\"b\"}", new RelayMessage.RegisterPush("a\"b").json());
+        assertEquals("{\"type\":\"unregister-push\",\"v\":1,\"token\":\"t\"}", new RelayMessage.UnregisterPush("t").json());
+        assertEquals(Optional.of(new RelayMessage.UnregisterPush("t")),
+                RelayMessage.parse("{\"type\":\"unregister-push\",\"v\":1,\"token\":\"t\"}"));
     }
 
     @Test

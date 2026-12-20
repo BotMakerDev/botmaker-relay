@@ -8,6 +8,7 @@ import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.StatusCode;
 
 import java.nio.ByteBuffer;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -23,6 +24,7 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
     private volatile Session session;
     private volatile PipeEnd peer;
     private final AtomicBoolean helloSeen = new AtomicBoolean();
+    private final MessageRate rate = new MessageRate(System::nanoTime);
 
     PipeEnd(Pairings pairings, String pcId) {
         this.pairings = pairings;
@@ -35,6 +37,8 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
     @Override
     public final void onWebSocketOpen(Session opened) {
         session = opened;
+        // A text is a relay message (a hello, a push token): small. Binary frames keep the container's 4 MiB.
+        opened.setMaxTextMessageSize(Pairings.MAX_TEXT);
         opened();
         opened.demand();
     }
@@ -49,6 +53,12 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
 
     @Override
     public final void onWebSocketText(String message) {
+        if (!rate.tryTake()) {
+            RelayServer.log("flood-closed", Map.of("pcId", pcId, "socket", getClass().getSimpleName()));
+            close(StatusCode.POLICY_VIOLATION, "Too many messages");
+            demand();                                   // read on, so the close completes at once
+            return;
+        }
         try {
             handleText(message);
         } finally {

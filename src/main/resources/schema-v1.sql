@@ -1,7 +1,8 @@
 -- SPDX-FileCopyrightText: 2026 LiQiyeDev
 -- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-create schema if not exists pilot;
+-- The schema itself is made by PostgresStore only when it is missing: `create schema if not exists` needs CREATE on
+-- the whole database even when the schema exists, and the relay's role holds CREATE on schema pilot only.
 
 -- One row per registered PC. secret_hash is SHA-256 of the PC's secret; the secret itself is never stored.
 create table if not exists pilot.pcs (

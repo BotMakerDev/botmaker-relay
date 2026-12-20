@@ -67,8 +67,13 @@ public final class PhoneSocket extends PipeEnd {
     @Override
     void handleText(String message) {
         // A push token is the relay's business, never forwarded; before paired it is dropped.
-        if (RelayMessage.parse(message).orElse(null) instanceof RelayMessage.RegisterPush push) {
+        RelayMessage parsed = RelayMessage.parse(message).orElse(null);
+        if (parsed instanceof RelayMessage.RegisterPush push) {
             if (paired) pairings.registerPush(pcId, push.token());
+            return;
+        }
+        if (parsed instanceof RelayMessage.UnregisterPush gone) {
+            if (paired) pairings.unregisterPush(pcId, gone.token());
             return;
         }
         synchronized (this) {

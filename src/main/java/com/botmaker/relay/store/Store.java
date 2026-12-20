@@ -30,6 +30,9 @@ public interface Store {
     /** Forgets one token for every PC (FCM said it is dead). */
     void removePushTarget(String fcmToken);
 
+    /** Forgets one token for one PC only (the phone unpaired from that PC); its other PCs keep it. */
+    void removePushTarget(String pcId, String fcmToken);
+
     /** Forgets every token of the PC. */
     void removePushTargets(String pcId);
 

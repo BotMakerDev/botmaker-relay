@@ -31,6 +31,12 @@ class MemoryStoreTest {
         assertEquals(List.of("shared"), store.pushTargets(b), "forgetting one PC's tokens leaves the other's");
 
         store.addPushTarget(a, "shared");
+        store.removePushTarget(a, "shared");             // the phone unpaired from a only
+        assertEquals(List.of(), store.pushTargets(a));
+        assertEquals(List.of("shared"), store.pushTargets(b), "b keeps the phone's registration");
+        store.removePushTarget(Ids.pcId(), "shared");    // an unknown PC: nothing to remove, no error
+
+        store.addPushTarget(a, "shared");
         store.removePushTarget("shared");                // FCM says it is gone: gone for every PC
         assertEquals(List.of(), store.pushTargets(a));
         assertEquals(List.of(), store.pushTargets(b));

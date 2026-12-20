@@ -18,27 +18,43 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The {@link Store} in Postgres, schema {@code pilot}. It opens a connection for each call: the relay's few
- * database calls (a registration, a token, a daily cleanup) do not need a pool yet.
+ * database calls (a registration, a token, a daily cleanup) do not need a pool. At most {@link #MAX_CONNECTIONS}
+ * are open at once, though: a flood of calls waits for a slot, then fails, and never exhausts the database's own
+ * connections.
  */
 public final class PostgresStore implements Store {
 
     /** A database that does not answer must not hold a request thread: seconds, as the pgjdbc properties take them. */
     static final int CONNECT_TIMEOUT_SECONDS = 5;
     static final int SOCKET_TIMEOUT_SECONDS = 15;
+    /** Connections open at once, at most; a call past them waits up to {@link #CONNECT_TIMEOUT_SECONDS}. */
+    static final int MAX_CONNECTIONS = 4;
 
     private final String url;
     private final String user;
     private final String password;
+    private final Semaphore slots = new Semaphore(MAX_CONNECTIONS, true);
 
-    /** Connects once to check the database answers, and creates the schema when it is absent. */
+    /**
+     * Connects once to check the database answers, and creates the tables when they are absent. The schema is created
+     * only when it is missing: {@code create schema if not exists} needs CREATE on the database even when the schema
+     * is there, and the relay's role holds CREATE on schema {@code pilot} only.
+     */
     public PostgresStore(String url, String user, String password) {
         this.url = url;
         this.user = user;
         this.password = password;
         try (Connection c = connect(); Statement s = c.createStatement()) {
+            boolean exists;
+            try (ResultSet row = s.executeQuery("select to_regnamespace('pilot') is not null")) {
+                exists = row.next() && row.getBoolean(1);
+            }
+            if (!exists) s.execute("create schema if not exists pilot");
             s.execute(schemaSql());
         } catch (SQLException e) {
             throw new StoreException("Cannot apply the database schema", e);
@@ -52,7 +68,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public boolean checkPc(String pcId, byte[] secretHash) {
-        try (Connection c = connect();
+        try (Slot slot = slot(); Connection c = connect();
              PreparedStatement q = c.prepareStatement("select secret_hash from pilot.pcs where pc_id = ?")) {
             q.setString(1, pcId);
             try (ResultSet rows = q.executeQuery()) {
@@ -76,7 +92,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public List<String> pushTargets(String pcId) {
-        try (Connection c = connect();
+        try (Slot slot = slot(); Connection c = connect();
              PreparedStatement q = c.prepareStatement("select fcm_token from pilot.push_targets where pc_id = ?")) {
             q.setString(1, pcId);
             List<String> tokens = new ArrayList<>();
@@ -95,6 +111,11 @@ public final class PostgresStore implements Store {
     }
 
     @Override
+    public void removePushTarget(String pcId, String fcmToken) {
+        update("delete from pilot.push_targets where pc_id = ? and fcm_token = ?", pcId, fcmToken);
+    }
+
+    @Override
     public void removePushTargets(String pcId) {
         update("delete from pilot.push_targets where pc_id = ?", pcId);
     }
@@ -105,12 +126,30 @@ public final class PostgresStore implements Store {
     }
 
     private int update(String sql, Object... params) {
-        try (Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
             for (int i = 0; i < params.length; i++) q.setObject(i + 1, params[i]);
             return q.executeUpdate();
         } catch (SQLException e) {
             throw new StoreException("Cannot write to the database", e);
         }
+    }
+
+    /** One of the {@link #MAX_CONNECTIONS} slots, held until closed. */
+    private interface Slot extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    private Slot slot() {
+        try {
+            if (!slots.tryAcquire(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw new StoreException("Every database connection is busy", null);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new StoreException("Interrupted while waiting for a database connection", e);
+        }
+        return slots::release;
     }
 
     private Connection connect() throws SQLException {

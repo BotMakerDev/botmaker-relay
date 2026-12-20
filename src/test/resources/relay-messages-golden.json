@@ -10,6 +10,7 @@
     {"name": "offline", "json": "{\"type\":\"offline\",\"v\":1}"},
     {"name": "busy", "json": "{\"type\":\"busy\",\"v\":1}"},
     {"name": "register-push", "json": "{\"type\":\"register-push\",\"v\":1,\"token\":\"fcm-token-123\"}"},
+    {"name": "unregister-push", "json": "{\"type\":\"unregister-push\",\"v\":1,\"token\":\"fcm-token-123\"}"},
     {"name": "hello", "json": "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw\"}"}
   ],
   "rejected": [
@@ -20,6 +21,8 @@
     "{\"type\":\"forget-push\",\"v\":2}",
     "{\"type\":\"incoming\",\"v\":1}",
     "{\"type\":\"register-push\",\"v\":1}",
+    "{\"type\":\"unregister-push\",\"v\":1}",
+    "{\"type\":\"unregister-push\",\"v\":1,\"token\":\"\"}",
     "{\"type\":\"hello\",\"v\":1}",
     "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0O\"}",
     "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw==\"}",

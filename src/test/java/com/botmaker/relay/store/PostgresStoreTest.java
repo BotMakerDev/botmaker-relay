@@ -88,6 +88,39 @@ class PostgresStoreTest {
     }
 
     @Test
+    void unregisterRemovesTheTokenOfOnePcOnly() {
+        String a = Ids.pcId();
+        String b = Ids.pcId();
+        store.addPc(a, Ids.hash("a"));
+        store.addPc(b, Ids.hash("b"));
+        store.addPushTarget(a, "shared");
+        store.addPushTarget(a, "other");
+        store.addPushTarget(b, "shared");
+        store.removePushTarget(a, "shared");             // the phone unpaired from a
+        assertEquals(List.of("other"), store.pushTargets(a));
+        assertEquals(List.of("shared"), store.pushTargets(b), "b keeps the phone's registration");
+        store.removePushTarget(a, "never-there");        // nothing to remove: no error
+    }
+
+    @Test
+    void aRoleWithoutCreateOnTheDatabaseStartsOnAnExistingSchema() throws SQLException {
+        // The deployed relay's role: the schema is made for it (owned by it), and it has no CREATE on the database
+        // (m2 of the final review). It makes its tables itself, at its first start and every start after.
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("drop schema if exists pilot cascade");
+            s.execute("drop role if exists relay_only");
+            s.execute("create role relay_only login password 'relay-only-test'");
+            s.execute("revoke create on database " + c.getCatalog() + " from public");
+            s.execute("create schema pilot authorization relay_only");
+        }
+        PostgresStore limited = new PostgresStore(POSTGRES.getJdbcUrl(), "relay_only", "relay-only-test");
+        String pc = Ids.pcId();
+        limited.addPc(pc, Ids.hash("x"));
+        PostgresStore again = new PostgresStore(POSTGRES.getJdbcUrl(), "relay_only", "relay-only-test");
+        assertTrue(again.checkPc(pc, Ids.hash("x")));
+    }
+
+    @Test
     void deletingAPcDeletesItsPushTargets() throws SQLException {
         String pc = Ids.pcId();
         store.addPc(pc, Ids.hash("x"));

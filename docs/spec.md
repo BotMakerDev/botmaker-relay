@@ -116,7 +116,8 @@ PC and the phone, and a tampered frame is refused.
 - Core sends `wake` only for a question the phone can answer (the ask-once rules: never a `Secret`), at most once a
   minute per PC, and not while a phone is connected and watching.
 - An FCM token FCM reports as gone is deleted. A phone that unpairs (or a token reset on the PC) deletes its
-  registrations.
+  registrations: the phone by `unregister-push` for that PC, the PC by `forget-push` for all of its phones (see
+  [Relay messages](#relay-messages-wire-format)).
 - The Firebase project is the project's (BotMakerDev), used for Cloud Messaging only. `google-services.json` ships
   in the APK (not a secret); the relay's FCM service-account key is a secret on the relay host, typed there by the
   user, never in a repo or chat.
@@ -167,6 +168,48 @@ moved to). Listens on plain HTTP on loopback (Cloudflare or a VPS's reverse prox
 environment (database URL, FCM key file path, caps); a health route for monitoring; logs as JSON lines. Ships as an
 arm64 and amd64 container image, so the Pi and any VPS run the same thing.
 
+### Relay messages (wire format)
+
+Added 2026-12-20 by the final-review fix wave; the source of truth for the exact text is botmaker-relay's
+`relay-messages-golden.json` (copied byte for byte into botmaker-pilot as `relay-golden.json`, SHA-256 pinned).
+
+Every relay message is one WebSocket **text** frame holding a JSON object `{"type":"<type>","v":1, …fields}`, in
+that key order. A reader ignores a message whose `type` or `v` it does not know, a field it does not know, and a
+required field that is missing, empty or not a string. Binary frames on a data socket are ciphertext and are never
+read by the relay.
+
+| Type | Direction | Fields | Meaning |
+|---|---|---|---|
+| `incoming` | relay → PC (control) | `connId` | a phone waits; open `/relay/pc/<connId>` |
+| `replaced` | relay → PC (control) | | another control socket of this `pcId` took over |
+| `paired` | PC → relay (control) | `connId` | the local server took this phone's token |
+| `paired` | relay → phone | (none) | the PC confirmed this phone; push messages are accepted from now on |
+| `refused` | PC → relay (control) | `connId` | close the phone with 1008 `"The PC refused"`, count a strike |
+| `wake` | PC → relay (control) | | push every phone registered for this PC (once a minute at most) |
+| `forget-push` | PC → relay (control) | | delete every push registration of this PC (token reset) |
+| `offline` | relay → phone | | no PC connected; the relay closes |
+| `busy` | relay → phone | | the relay is at a cap; the relay closes |
+| `register-push` | phone → relay | `token` (≤ 4096 chars) | wake this phone for this PC; paired phone sockets only |
+| `unregister-push` | phone → relay | `token` (≤ 4096 chars) | stop waking this phone for this PC only; paired phone sockets only |
+| `hello` | each end of a data pipe, forwarded | `salt` (16 bytes, base64url, no padding) | key salt; one per end |
+
+`unregister-push` is new in the fix wave. An older relay ignores it (unknown type), so a new app against an old relay
+loses nothing but the unregistration; an older app never sends it. The phone sends it when the person forgets a relay
+PC in the app: on a short socket opened for that purpose (hello, token frame, `paired`, `unregister-push`, close). If
+that fails, the app keeps the debt and tries again on later launches until it succeeds, the PC refuses the pairing
+(a token reset already forgot every registration), or the same PC is saved again.
+
+Limits every relay socket enforces (also new in the fix wave):
+
+- A text frame over 8 KiB closes the socket with 1009. Binary frames keep the 4 MiB cap.
+- More than a burst of 20 texts, refilled at 10 a second, closes the socket with 1008 `"Too many messages"`.
+- A PC's `forget-push` runs at most once in 10 s per control socket; one asked for sooner runs once, at the end.
+- A phone whose data socket the PC opened must be confirmed (`paired`) within 20 s. Past that the relay closes it with
+  1008 `"Not paired in time"` and counts a strike against (`pcId`, the phone's address), like a refusal. The PC's
+  bridge gives up sooner on its own: no token frame, or no answer of the local server, within 15 s, and it sends
+  `refused`.
+- The relay runs the database calls sockets cause on one thread with a bounded queue, at most 4 connections at once.
+
 ### Hosting on the Pi (the homelab repo, not this one)
 
 Recorded in the homelab's `docs/notes/phase-8.md`: Cloudflare route `pilot.botmakerhub.com` to
@@ -182,7 +225,8 @@ Kuma check on the health route.
   as `UNKNOWN`, which there is the tailnet.
 - When the relay is unreachable or busy, the PC's Pilot window says so and offers the other transports; it does not
   switch by itself (a silent switch would change the pairing link under the phone).
-- The relay's own messages (`incoming`, `paired`, `wake`, `register-push`) are versioned from the first release; a
+- The relay's own messages (`incoming`, `paired`, `wake`, `register-push`, `unregister-push` and the rest of
+  [Relay messages](#relay-messages-wire-format)) are versioned from the first release; a
   client ignores what it does not know, as the Pilot wire does.
 
 ## Left to the builder

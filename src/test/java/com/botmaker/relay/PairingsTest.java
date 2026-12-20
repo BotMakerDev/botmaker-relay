@@ -514,6 +514,7 @@ class PairingsTest {
         byte[] sentinel = bytes(16);
         phone.binary(sentinel);
         assertArrayEquals(sentinel, data.nextBinary());
+        server.pairings().flushStore();
         assertEquals(List.of("tok-late"), store.pushTargets(pcId), "after paired: stored");
         assertEquals(0, data.got.size(), "handled by the relay, never forwarded to the PC");
     }
@@ -528,6 +529,7 @@ class PairingsTest {
         paired.phone.text(registerPush("tok-0"));
         paired.phone.binary(bytes(8));
         paired.data.nextBinary();
+        server.pairings().flushStore();
 
         List<String> targets = store.pushTargets(pcId);
         assertEquals(10, targets.size(), "at most 10 per PC: " + targets);
@@ -566,8 +568,120 @@ class PairingsTest {
         // Sentinel: the control socket handles its messages in order, so once paired is answered, forget-push was done.
         control.text(new RelayMessage.Paired(connId).json());
         assertEquals(PAIRED, phone.nextText());
+        server.pairings().flushStore();
         assertEquals(List.of(), store.pushTargets(pcId));
         assertEquals(List.of("tok-a"), store.pushTargets(other), "another PC's registrations stay");
+    }
+
+    @Test
+    void forgetPushIsCoalesced() throws Exception {
+        startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
+                Duration.ofSeconds(20), Duration.ofSeconds(1)));
+        Peer control = control(pcId, secret);
+        store.addPushTarget(pcId, "tok-a");
+        control.text(FORGET_PUSH);
+        awaitTrue(() -> store.pushTargets(pcId).isEmpty(), "the first forget-push runs at once");
+
+        store.addPushTarget(pcId, "tok-b");
+        long sent = System.nanoTime();
+        for (int i = 0; i < 5; i++) control.text(FORGET_PUSH);   // inside the interval: one, at its end
+        Thread.sleep(300);
+        server.pairings().flushStore();
+        assertEquals(List.of("tok-b"), store.pushTargets(pcId), "held until the interval ends");
+        awaitTrue(() -> store.pushTargets(pcId).isEmpty(), "the held forget-push ran");
+        assertTrue(System.nanoTime() - sent >= TimeUnit.MILLISECONDS.toNanos(500), "not before the interval");
+        assertEquals(1, control.closed.getCount(), "a few forget-push are no flood");
+    }
+
+    @Test
+    void phoneUnregistersItsTokenForThisPcOnly() throws Exception {
+        String other = Ids.pcId();
+        store.addPc(other, Ids.hash(Ids.secret()));
+        store.addPushTarget(other, "tok-a");
+        Pair paired = pairedPhone();
+        paired.phone.text(registerPush("tok-a"));
+        paired.phone.text(registerPush("tok-b"));
+        paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        server.pairings().flushStore();
+        assertEquals(List.of("tok-b"), store.pushTargets(pcId));
+        assertEquals(List.of("tok-a"), store.pushTargets(other), "another PC keeps the phone's registration");
+        assertEquals(0, paired.data.got.size(), "not forwarded");
+    }
+
+    @Test
+    void unpairedPhoneCannotUnregister() throws Exception {
+        store.addPushTarget(pcId, "tok-a");
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+        phone.text(new RelayMessage.UnregisterPush("tok-a").json());
+        phone.text(HELLO);
+        assertEquals(HELLO, data.nextText());
+        server.pairings().flushStore();
+        assertEquals(List.of("tok-a"), store.pushTargets(pcId));
+    }
+
+    @Test
+    void phoneThePcNeverConfirmsIsClosedAndCounted() throws Exception {
+        startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
+                Duration.ofMillis(500), Duration.ofSeconds(10)));
+        Peer control = control(pcId, secret);
+        String ip = "203.0.113.20";
+        for (int i = 0; i < Pairings.REFUSALS; i++) {
+            Peer phone = phone(pcId, ip);
+            Peer data = data(pcId, secret, incoming(control));
+            phone.text(HELLO);
+            assertEquals(HELLO, data.nextText());
+            phone.awaitClose();                         // never paired: the slot comes free, pings or not
+            assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
+            assertEquals(Pairings.NOT_PAIRED, phone.closeReason);
+            data.awaitClose();
+        }
+        assertEquals(429, phoneStatus(pcId, ip), "counted like refusals");
+    }
+
+    @Test
+    void pairedPhoneOutlivesThePairingDeadline() throws Exception {
+        startRelay(store, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1),
+                Duration.ofMillis(300), Duration.ofSeconds(10)));
+        Pair paired = pairedPhone();
+        Thread.sleep(900);
+        byte[] sentinel = bytes(16);
+        paired.data.binary(sentinel);
+        assertArrayEquals(sentinel, paired.phone.nextBinary());
+        assertEquals(1, paired.phone.closed.getCount(), "a paired phone has no deadline");
+    }
+
+    @Test
+    void largeTextClosesEverySocket() throws Exception {
+        String big = "{\"type\":\"wake\",\"v\":1,\"pad\":\"" + "x".repeat(Pairings.MAX_TEXT) + "\"}";
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+        phone.text(big);
+        phone.awaitClose();
+        assertEquals(StatusCode.MESSAGE_TOO_LARGE, phone.closeCode);
+        data.awaitClose();
+        control.text(big);
+        control.awaitClose();
+        assertEquals(StatusCode.MESSAGE_TOO_LARGE, control.closeCode);
+    }
+
+    @Test
+    void textFloodClosesTheSocket() throws Exception {
+        Peer control = control(pcId, secret);
+        for (int i = 0; i < 200; i++) control.text("{\"type\":\"forget-push\",\"v\":1}");
+        control.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, control.closeCode);
+
+        Peer again = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        incoming(again);
+        for (int i = 0; i < 200; i++) phone.text("not json");
+        phone.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
     }
 
     @Test
@@ -577,6 +691,7 @@ class PairingsTest {
         paired.phone.text(FORGET_PUSH);
         paired.phone.binary(bytes(8));
         paired.data.nextBinary();
+        server.pairings().flushStore();
         assertEquals(List.of("tok-a"), store.pushTargets(pcId));
         assertEquals(0, paired.data.got.size(), "not forwarded either");
     }
@@ -608,6 +723,14 @@ class PairingsTest {
         control.text(new RelayMessage.Paired(connId).json());
         assertEquals(PAIRED, phone.nextText());
         return new Pair(control, phone, data);
+    }
+
+    private static void awaitTrue(java.util.function.BooleanSupplier condition, String what) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < deadline, what);
+            Thread.sleep(20);
+        }
     }
 
     private static String registerPush(String token) {
@@ -691,6 +814,7 @@ class PairingsTest {
         final AtomicInteger pongs = new AtomicInteger();
         volatile Session session;
         volatile int closeCode;
+        volatile String closeReason;
 
         @Override
         public void onWebSocketOpen(Session opened) {
@@ -718,6 +842,7 @@ class PairingsTest {
         @Override
         public void onWebSocketClose(int status, String reason, Callback callback) {
             closeCode = status;
+            closeReason = reason;
             closed.countDown();
             callback.succeed();
         }

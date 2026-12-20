@@ -104,6 +104,17 @@ public sealed interface RelayMessage {
     }
 
     /**
+     * Phone to relay: forget this FCM token for this socket's PC (the person forgot the PC in the app). Accepted on a
+     * paired phone socket only, like {@link RegisterPush}; the token's registrations for other PCs stay.
+     */
+    record UnregisterPush(String token) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("unregister-push", "token", token);
+        }
+    }
+
+    /**
      * First text frame of each side of a data socket: 16 random bytes, base64url without padding. {@link #parse}
      * rejects any other salt. The relay forwards this one message across the pair.
      */
@@ -140,6 +151,7 @@ public sealed interface RelayMessage {
             case "offline" -> Optional.of(new Offline());
             case "busy" -> Optional.of(new Busy());
             case "register-push" -> text(node, "token").map(RegisterPush::new);
+            case "unregister-push" -> text(node, "token").map(UnregisterPush::new);
             case "hello" -> text(node, "salt").filter(RelayMessage::isSalt).map(Hello::new);
             default -> Optional.empty();
         };
