@@ -5,6 +5,7 @@ package com.botmaker.relay;
 
 import com.botmaker.relay.store.PostgresStore;
 import com.botmaker.relay.store.Store;
+import com.botmaker.relay.store.StoreException;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -34,7 +35,15 @@ public final class RelayMain {
             System.exit(2);
             return;
         }
-        Store store = new PostgresStore(config.databaseUrl(), config.databaseUser(), password);
+        Store store;
+        try {
+            store = new PostgresStore(config.databaseUrl(), config.databaseUser(), password);
+        } catch (StoreException e) {
+            // One line, no stack trace: the cause can name the host and the user, never the password.
+            System.err.println(e.getMessage() + (e.getCause() == null ? "" : ": " + e.getCause().getMessage()));
+            System.exit(2);
+            return;
+        }
         RelayServer server = new RelayServer(config, store);
         CountDownLatch stopped = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

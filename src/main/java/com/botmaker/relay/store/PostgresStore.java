@@ -17,12 +17,17 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * The {@link Store} in Postgres, schema {@code pilot}. It opens a connection for each call: the relay's few
  * database calls (a registration, a token, a daily cleanup) do not need a pool yet.
  */
 public final class PostgresStore implements Store {
+
+    /** A database that does not answer must not hold a request thread: seconds, as the pgjdbc properties take them. */
+    static final int CONNECT_TIMEOUT_SECONDS = 5;
+    static final int SOCKET_TIMEOUT_SECONDS = 15;
 
     private final String url;
     private final String user;
@@ -109,7 +114,12 @@ public final class PostgresStore implements Store {
     }
 
     private Connection connect() throws SQLException {
-        return DriverManager.getConnection(url, user, password);
+        Properties props = new Properties();
+        props.setProperty("user", user);
+        props.setProperty("password", password);
+        props.setProperty("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
+        props.setProperty("socketTimeout", String.valueOf(SOCKET_TIMEOUT_SECONDS));
+        return DriverManager.getConnection(url, props);
     }
 
     private static String schemaSql() {

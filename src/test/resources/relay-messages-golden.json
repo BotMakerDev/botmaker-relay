@@ -1,0 +1,24 @@
+{
+  "messages": [
+    {"name": "incoming", "json": "{\"type\":\"incoming\",\"v\":1,\"connId\":\"c1a2b3\"}"},
+    {"name": "replaced", "json": "{\"type\":\"replaced\",\"v\":1}"},
+    {"name": "paired from the PC", "json": "{\"type\":\"paired\",\"v\":1,\"connId\":\"c1a2b3\"}"},
+    {"name": "paired toward the phone", "json": "{\"type\":\"paired\",\"v\":1}"},
+    {"name": "refused", "json": "{\"type\":\"refused\",\"v\":1,\"connId\":\"c1a2b3\"}"},
+    {"name": "wake", "json": "{\"type\":\"wake\",\"v\":1}"},
+    {"name": "offline", "json": "{\"type\":\"offline\",\"v\":1}"},
+    {"name": "busy", "json": "{\"type\":\"busy\",\"v\":1}"},
+    {"name": "register-push", "json": "{\"type\":\"register-push\",\"v\":1,\"token\":\"fcm-token-123\"}"},
+    {"name": "hello", "json": "{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0ODw\"}"}
+  ],
+  "rejected": [
+    "{\"type\":\"shout\",\"v\":1}",
+    "{\"type\":\"wake\",\"v\":2}",
+    "{\"type\":\"wake\"}",
+    "{\"type\":\"incoming\",\"v\":1}",
+    "{\"type\":\"register-push\",\"v\":1}",
+    "{\"type\":\"hello\",\"v\":1}",
+    "not json",
+    "[{\"type\":\"wake\",\"v\":1}]"
+  ]
+}
