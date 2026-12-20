@@ -64,6 +64,17 @@ class RelayServerTest {
     }
 
     @Test
+    void firebaseProjectIdIsUnsetByDefaultAndReadFromEnv() {
+        assertNull(RelayConfig.fromEnv(DB).firebaseProjectId(), "accounts off");
+        Map<String, String> blank = new java.util.HashMap<>(DB);
+        blank.put("RELAY_FIREBASE_PROJECT_ID", "  ");
+        assertNull(RelayConfig.fromEnv(blank).firebaseProjectId(), "blank is unset");
+        Map<String, String> set = new java.util.HashMap<>(DB);
+        set.put("RELAY_FIREBASE_PROJECT_ID", "botmaker-pilot");
+        assertEquals("botmaker-pilot", RelayConfig.fromEnv(set).firebaseProjectId());
+    }
+
+    @Test
     void fromEnvReadsEveryVariable() {
         RelayConfig config = RelayConfig.fromEnv(Map.of(
                 "RELAY_PORT", "9000",

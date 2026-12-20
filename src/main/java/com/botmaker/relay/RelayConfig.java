@@ -20,14 +20,23 @@ import java.util.Map;
  *                             127.0.0.1)
  * @param webDir               the directory holding the Pilot web build ({@code RELAY_WEB_DIR}), or null: {@code /p/*}
  *                             answers 404
+ * @param firebaseProjectId    the Firebase project whose ID tokens the relay accepts
+ *                             ({@code RELAY_FIREBASE_PROJECT_ID}), or null: accounts are off
  */
 public record RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
-                          Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir) {
+                          Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir,
+                          String firebaseProjectId) {
 
-    /** A configuration with no web app. */
+    /** A configuration with no accounts. */
+    public RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
+                       Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir) {
+        this(port, databaseUrl, databaseUser, databasePasswordFile, fcmKeyFile, totalMbit, trustedProxy, webDir, null);
+    }
+
+    /** A configuration with no web app and no accounts. */
     public RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
                        Path fcmKeyFile, int totalMbit, String trustedProxy) {
-        this(port, databaseUrl, databaseUser, databasePasswordFile, fcmKeyFile, totalMbit, trustedProxy, null);
+        this(port, databaseUrl, databaseUser, databasePasswordFile, fcmKeyFile, totalMbit, trustedProxy, null, null);
     }
 
     static final int DEFAULT_PORT = 8095;
@@ -55,7 +64,8 @@ public record RelayConfig(int port, String databaseUrl, String databaseUser, Pat
                 fcmKeyFile == null ? null : Path.of(fcmKeyFile),
                 totalMbit,
                 trustedProxy == null ? DEFAULT_TRUSTED_PROXY : trustedProxy,
-                webDir == null ? null : Path.of(webDir));
+                webDir == null ? null : Path.of(webDir),
+                optional(env, "RELAY_FIREBASE_PROJECT_ID"));
     }
 
     private static String optional(Map<String, String> env, String name) {
