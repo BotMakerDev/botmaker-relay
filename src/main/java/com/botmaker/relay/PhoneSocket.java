@@ -31,6 +31,9 @@ public final class PhoneSocket extends PipeEnd {
     DataSocket data;
     ScheduledFuture<?> timeout;
 
+    /** True once the PC confirmed this phone ({@code paired} was sent to it); only then is a push token accepted. */
+    volatile boolean paired;
+
     /** The frames held until {@link #attach}: {@code String} for a hello, {@code byte[]} for ciphertext; then null. */
     private List<Object> early = new ArrayList<>();
     private long earlyBytes;
@@ -63,6 +66,11 @@ public final class PhoneSocket extends PipeEnd {
 
     @Override
     void handleText(String message) {
+        // A push token is the relay's business, never forwarded; before paired it is dropped.
+        if (RelayMessage.parse(message).orElse(null) instanceof RelayMessage.RegisterPush push) {
+            if (paired) pairings.registerPush(pcId, push.token());
+            return;
+        }
         synchronized (this) {
             if (early != null) {
                 if (isHello(message) && firstHello()) {

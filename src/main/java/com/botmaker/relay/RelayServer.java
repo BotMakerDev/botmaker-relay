@@ -3,6 +3,8 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.push.NoPush;
+import com.botmaker.relay.push.PushSender;
 import com.botmaker.relay.store.Store;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -22,8 +24,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -44,13 +50,23 @@ public final class RelayServer implements AutoCloseable {
     private final Pairings.Timing timing;
     private final Pairings.Caps caps;
     private final RegisterHandler register;
+    private final PushSender push;
+    private final Executor pushExecutor;
+    private ExecutorService ownPushExecutor;
     private Server server;
     private ServerConnector connector;
     private ScheduledExecutorService cleaner;
     private Pairings pairings;
 
+    /** A relay that sends no push ({@link NoPush}). */
     public RelayServer(RelayConfig config, Store store) {
-        this(config, store, Clock.systemUTC(), Pairings.Timing.DEFAULT);
+        this(config, store, new NoPush());
+    }
+
+    /** A relay that wakes phones through {@code push}; see {@link RelayMain} for how it is chosen. */
+    public RelayServer(RelayConfig config, Store store, PushSender push) {
+        this(config, store, Clock.systemUTC(), Pairings.Timing.DEFAULT, Pairings.Caps.of(config.totalMbit()), push,
+                null);
     }
 
     RelayServer(RelayConfig config, Store store, Clock clock) {
@@ -58,8 +74,8 @@ public final class RelayServer implements AutoCloseable {
     }
 
     /**
-     * The clock drives the per-address limits and the 90-day cutoff; tests pass one they move by hand, and shorter
-     * socket timings.
+     * The clock drives the per-address limits, the wake limit and the 90-day cutoff; tests pass one they move by
+     * hand, and shorter socket timings.
      */
     RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing) {
         this(config, store, clock, timing, Pairings.Caps.of(config.totalMbit()));
@@ -67,11 +83,22 @@ public final class RelayServer implements AutoCloseable {
 
     /** As above, with the bandwidth caps given too (tests use small ones). */
     RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing, Pairings.Caps caps) {
+        this(config, store, clock, timing, caps, new NoPush(), null);
+    }
+
+    /**
+     * As above, with the push sender and the executor its sends run on. A null executor means the relay's own small
+     * pool (started and stopped with the relay); tests pass {@code Runnable::run} to send on the calling thread.
+     */
+    RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing, Pairings.Caps caps,
+                PushSender push, Executor pushExecutor) {
         this.config = config;
         this.store = store;
         this.clock = clock;
         this.timing = timing;
         this.caps = caps;
+        this.push = push;
+        this.pushExecutor = pushExecutor;
         this.register = new RegisterHandler(store, config.trustedProxy(), clock);
     }
 
@@ -83,7 +110,9 @@ public final class RelayServer implements AutoCloseable {
         bound.setHost(HOST);
         bound.setPort(config.port());
         built.addConnector(bound);
-        Pairings made = new Pairings(store, clock, timing, caps, config.trustedProxy());
+        ExecutorService ownPool = pushExecutor == null ? newPushPool() : null;
+        Waker waker = new Waker(store, push, clock, pushExecutor == null ? ownPool : pushExecutor);
+        Pairings made = new Pairings(store, waker, clock, timing, caps, config.trustedProxy());
         WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, made::configure);
         sockets.setHandler(new Router());
         built.setHandler(sockets);
@@ -91,6 +120,7 @@ public final class RelayServer implements AutoCloseable {
             built.start();
         } catch (Exception e) {
             made.close();
+            if (ownPool != null) ownPool.shutdownNow();
             try {
                 built.stop();
             } catch (Exception stopFailure) {
@@ -101,13 +131,26 @@ public final class RelayServer implements AutoCloseable {
         server = built;
         connector = bound;
         pairings = made;
-        cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
+        ownPushExecutor = ownPool;
+        cleaner =Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-cleanup");
             thread.setDaemon(true);
             return thread;
         });
         cleaner.scheduleAtFixedRate(this::cleanup, 0, 1, TimeUnit.DAYS);
         log("start", Map.of("port", bound.getLocalPort()));
+    }
+
+    /** Two threads and a queue of 256 sends: a wake past that is dropped (the Waker logs it), never run on a socket thread. */
+    private static ExecutorService newPushPool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, new LinkedBlockingQueue<>(256),
+                task -> {
+                    Thread thread = new Thread(task, "relay-push");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     /** The live pairings, for tests; null when stopped. */
@@ -127,12 +170,15 @@ public final class RelayServer implements AutoCloseable {
         Server stopping = server;
         ScheduledExecutorService stoppingCleaner = cleaner;
         Pairings stoppingPairings = pairings;
+        ExecutorService stoppingPush = ownPushExecutor;
+        ownPushExecutor = null;
         server = null;
         connector = null;
         cleaner = null;
         pairings = null;
         stoppingCleaner.shutdownNow();
         stoppingPairings.close();
+        if (stoppingPush != null) stoppingPush.shutdownNow();
         stopping.stop();
         log("stop", Map.of());
     }
@@ -148,7 +194,7 @@ public final class RelayServer implements AutoCloseable {
     }
 
     /** One JSON line on stdout: the event, then its fields. Never put a secret or a file's content in {@code fields}. */
-    static void log(String event, Map<String, ?> fields) {
+    public static void log(String event, Map<String, ?> fields) {
         Map<String, Object> line = new LinkedHashMap<>();
         line.put("ts", java.time.Instant.now().toString());
         line.put("event", event);

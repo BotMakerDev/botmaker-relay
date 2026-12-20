@@ -56,6 +56,7 @@ class PairingsTest {
 
     private final ObjectMapper json = new ObjectMapper();
     private final Random random = new Random(7);
+    private final RecordingPush push = new RecordingPush();
     private MutableClock clock;
     private Store store;
     private RelayServer server;
@@ -85,7 +86,7 @@ class PairingsTest {
         if (server != null) server.close();
         store = using;
         server = new RelayServer(new RelayConfig(0, "u", "u", Path.of("/p"), null, 150, "127.0.0.1"), store, clock,
-                timing, caps);
+                timing, caps, push, Runnable::run);
         server.start();
     }
 
@@ -494,7 +495,94 @@ class PairingsTest {
         assertTrue(seen.await(5, TimeUnit.SECONDS), "seen on connect, then on each tick");
     }
 
+    @Test
+    void registerOnlyAfterPaired() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+
+        phone.text(registerPush("tok-early"));
+        phone.text(HELLO);
+        Peer data = data(pcId, secret, connId);
+        // The hello was sent after the register-push, on the same socket: once it crosses, the register-push is dealt with.
+        assertEquals(HELLO, data.nextText());
+        assertEquals(List.of(), store.pushTargets(pcId), "before paired: ignored");
+
+        control.text(new RelayMessage.Paired(connId).json());
+        assertEquals(PAIRED, phone.nextText());
+        phone.text(registerPush("tok-late"));
+        byte[] sentinel = bytes(16);
+        phone.binary(sentinel);
+        assertArrayEquals(sentinel, data.nextBinary());
+        assertEquals(List.of("tok-late"), store.pushTargets(pcId), "after paired: stored");
+        assertEquals(0, data.got.size(), "handled by the relay, never forwarded to the PC");
+    }
+
+    @Test
+    void registerPushIsValidated() throws Exception {
+        Pair paired = pairedPhone();
+        paired.phone.text(registerPush("   "));
+        paired.phone.text(registerPush("x".repeat(4097)));
+        paired.phone.text(registerPush("y".repeat(4096)));
+        for (int i = 0; i < 12; i++) paired.phone.text(registerPush("tok-" + i));
+        paired.phone.text(registerPush("tok-0"));
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+
+        List<String> targets = store.pushTargets(pcId);
+        assertEquals(10, targets.size(), "at most 10 per PC: " + targets);
+        assertTrue(targets.contains("y".repeat(4096)), "4096 characters is allowed");
+        assertTrue(targets.contains("tok-0") && targets.contains("tok-7"), "the first ones are kept: " + targets);
+        assertTrue(!targets.contains("tok-9") && !targets.contains("tok-11"), "past the cap: ignored");
+        assertTrue(!targets.contains("   ") && !targets.contains("x".repeat(4097)));
+    }
+
+    @Test
+    void wakeOnTheControlSocketPushesOncePerMinute() throws Exception {
+        store.addPushTarget(pcId, "tok-a");
+        Peer control = control(pcId, secret);
+        control.text(WAKE);
+        assertEquals("tok-a", push.next());
+        control.text(WAKE);                                  // within the minute: dropped
+        clock.advance(Duration.ofSeconds(60));
+        store.removePushTarget("tok-a");
+        store.addPushTarget(pcId, "tok-b");
+        control.text(WAKE);
+        assertEquals("tok-b", push.next(), "a second wake in the first minute would have sent tok-a again");
+        assertEquals(0, push.pending());
+    }
+
+    @Test
+    void phoneCannotWake() throws Exception {
+        store.addPushTarget(pcId, "tok-a");
+        Pair paired = pairedPhone();
+        paired.phone.text(WAKE);
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        assertEquals(0, push.pending());
+    }
+
     // --- helpers ---
+
+    private static final String WAKE = "{\"type\":\"wake\",\"v\":1}";
+
+    private record Pair(Peer control, Peer phone, Peer data) {
+    }
+
+    /** A phone that has received {@code paired}, with the PC's data socket open. */
+    private Pair pairedPhone() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        Peer data = data(pcId, secret, connId);
+        control.text(new RelayMessage.Paired(connId).json());
+        assertEquals(PAIRED, phone.nextText());
+        return new Pair(control, phone, data);
+    }
+
+    private static String registerPush(String token) {
+        return new RelayMessage.RegisterPush(token).json();
+    }
 
     private byte[] bytes(int size) {
         byte[] out = new byte[size];

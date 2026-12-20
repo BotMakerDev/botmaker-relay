@@ -42,6 +42,8 @@ final class Pairings implements AutoCloseable {
     static final int MAX_PHONES = 4;
     static final int MAX_MESSAGE = 4 * 1024 * 1024;
     static final int PHONES_PER_MINUTE = 30;
+    static final int MAX_PUSH_TARGETS = 10;
+    static final int MAX_PUSH_TOKEN = 4096;
     static final int REFUSALS = 5;
     static final Duration REFUSAL_BLOCK = Duration.ofMinutes(10);
 
@@ -77,6 +79,8 @@ final class Pairings implements AutoCloseable {
     }
 
     private final Store store;
+    private final Waker waker;
+    private final Object pushLock = new Object();
     private final Clock clock;
     private final Timing timing;
     private final Caps caps;
@@ -93,8 +97,9 @@ final class Pairings implements AutoCloseable {
     private final Map<String, Strikes> strikes = new HashMap<>();
     private Instant nextStrikeSweep = Instant.MIN;
 
-    Pairings(Store store, Clock clock, Timing timing, Caps caps, String trustedProxy) {
+    Pairings(Store store, Waker waker, Clock clock, Timing timing, Caps caps, String trustedProxy) {
         this.store = store;
+        this.waker = waker;
         this.clock = clock;
         this.timing = timing;
         this.caps = caps;
@@ -207,7 +212,35 @@ final class Pairings implements AutoCloseable {
             phone = phones.get(connId);
             if (phone == null || phone.link != link) return;
         }
+        phone.paired = true;
         phone.sendText(new RelayMessage.Paired("").json());
+    }
+
+    /** The PC asked to wake its phones. */
+    void wake(PcLink link) {
+        waker.wake(link.pcId);
+    }
+
+    /**
+     * A paired phone offers its FCM token. Ignored when blank or over {@value #MAX_PUSH_TOKEN} characters, when the PC
+     * already has {@value #MAX_PUSH_TARGETS} tokens, and when the token is already there.
+     */
+    void registerPush(String pcId, String token) {
+        if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) return;
+        try {
+            synchronized (pushLock) {
+                List<String> known = store.pushTargets(pcId);
+                if (known.contains(token)) return;
+                if (known.size() >= MAX_PUSH_TARGETS) {
+                    RelayServer.log("push-register-ignored", Map.of("pcId", pcId, "reason", "too many targets"));
+                    return;
+                }
+                store.addPushTarget(pcId, token);
+            }
+            RelayServer.log("push-registered", Map.of("pcId", pcId));
+        } catch (RuntimeException e) {
+            RelayServer.log("push-register-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
+        }
     }
 
     /** The PC will not serve this phone: close it, and count it against the phone's address. */

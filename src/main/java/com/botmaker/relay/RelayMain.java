@@ -3,6 +3,9 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.push.FcmSender;
+import com.botmaker.relay.push.NoPush;
+import com.botmaker.relay.push.PushSender;
 import com.botmaker.relay.store.PostgresStore;
 import com.botmaker.relay.store.Store;
 import com.botmaker.relay.store.StoreException;
@@ -44,7 +47,21 @@ public final class RelayMain {
             System.exit(2);
             return;
         }
-        RelayServer server = new RelayServer(config, store);
+        PushSender push;
+        if (config.fcmKeyFile() == null) {
+            push = new NoPush();
+        } else {
+            try {
+                // Read here, so a wrong key stops the start; the key itself is never logged or printed.
+                push = new FcmSender(config.fcmKeyFile());
+            } catch (IOException | IllegalArgumentException e) {
+                System.err.println("Cannot use the FCM key file " + config.fcmKeyFile() + ": "
+                        + (e instanceof IllegalArgumentException ? e.getMessage() : e.getClass().getSimpleName()));
+                System.exit(2);
+                return;
+            }
+        }
+        RelayServer server = new RelayServer(config, store, push);
         CountDownLatch stopped = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {

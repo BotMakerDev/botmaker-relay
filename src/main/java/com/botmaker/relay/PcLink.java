@@ -12,7 +12,8 @@ import java.util.Set;
 
 /**
  * {@code GET /relay/pc}: a PC's control socket, one per {@code pcId}. The relay tells it {@code incoming{connId}}
- * for each phone; it answers {@code paired} or {@code refused}. Nothing else crosses it. Public because Jetty calls
+ * for each phone; it answers {@code paired} or {@code refused}, and asks {@code wake} to push its phones. Nothing
+ * else crosses it. Public because Jetty calls
  * its listener methods.
  */
 public final class PcLink implements Session.Listener.AutoDemanding {
@@ -40,6 +41,7 @@ public final class PcLink implements Session.Listener.AutoDemanding {
         switch (RelayMessage.parse(message).orElse(null)) {
             case RelayMessage.Paired paired -> pairings.paired(this, paired.connId());
             case RelayMessage.Refused refused -> pairings.refused(this, refused.connId());
+            case RelayMessage.Wake wake -> pairings.wake(this);
             case null, default -> {
             }
         }
