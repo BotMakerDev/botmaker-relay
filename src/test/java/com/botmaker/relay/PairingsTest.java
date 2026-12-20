@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -121,7 +122,57 @@ class PairingsTest {
         data.text("{\"type\":\"register-push\",\"v\":1,\"token\":\"t\"}");
         data.binary(back);
         assertArrayEquals(back, phone.nextBinary());
-        assertNull(control.got.poll(), "the control socket saw only the incoming");
+        // Sentinel: the next thing on the control socket is the next phone's incoming, nothing from this pair.
+        phone(pcId, null);
+        incoming(control);
+    }
+
+    @Test
+    void secondHelloClosesItsEnd() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+        phone.text(HELLO);
+        assertEquals(HELLO, data.nextText(), "one hello crosses");
+        phone.text(HELLO);
+        phone.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
+        data.awaitClose();
+
+        // The same before the data socket opens, and from the PC's end.
+        Peer early = phone(pcId, null);
+        incoming(control);
+        early.text(HELLO);
+        early.text(HELLO);
+        early.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, early.closeCode);
+
+        Peer third = phone(pcId, null);
+        Peer thirdData = data(pcId, secret, incoming(control));
+        thirdData.text(HELLO);
+        assertEquals(HELLO, third.nextText());
+        thirdData.text(HELLO);
+        thirdData.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, thirdData.closeCode);
+        third.awaitClose();
+    }
+
+    @Test
+    void phoneCannotForgeControlMessages() throws Exception {
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        String connId = incoming(control);
+        Peer data = data(pcId, secret, connId);
+        phone.text(new RelayMessage.Paired(connId).json());
+        phone.text(new RelayMessage.Incoming(connId).json());
+        phone.text(new RelayMessage.Refused(connId).json());
+
+        byte[] sentinel = bytes(32);
+        phone.binary(sentinel);
+        assertArrayEquals(sentinel, data.nextBinary(), "the phone is still paired");
+        assertEquals(1, phone.closed.getCount(), "the phone was closed");
+        phone(pcId, null);
+        incoming(control);                              // the control socket got nothing the phone sent
     }
 
     @Test
@@ -135,11 +186,9 @@ class PairingsTest {
     void badSecretRejected() throws Exception {
         assertEquals(401, controlStatus(pcId, Ids.secret()), "wrong secret");
         assertEquals(401, controlStatus(Ids.pcId(), secret), "unknown pcId");
-        assertEquals(401, upgradeStatus("/relay/pc", new ClientUpgradeRequest()), "no headers");
-        ClientUpgradeRequest noBearer = new ClientUpgradeRequest();
-        noBearer.setHeader("Authorization", secret);
-        noBearer.setHeader("X-Pc-Id", pcId);
-        assertEquals(401, upgradeStatus("/relay/pc", noBearer), "no Bearer prefix");
+        assertEquals(401, upgradeStatus("/relay/pc", Map.of()), "no headers");
+        assertEquals(401, upgradeStatus("/relay/pc", Map.of("Authorization", secret, "X-Pc-Id", pcId)),
+                "no Bearer prefix");
     }
 
     @Test
@@ -154,10 +203,20 @@ class PairingsTest {
         assertEquals(BUSY, fifth.nextText());
         fifth.awaitClose();
 
+        // The client sees its close before the relay may have forgotten the phone: retry until a slot is free.
         phones.getFirst().session.close();
         phones.getFirst().awaitClose();
-        phone(pcId, null);
-        incoming(control);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            Peer next = phone(pcId, null);
+            String message = control.got.poll(500, TimeUnit.MILLISECONDS) instanceof String text ? text : null;
+            if (message != null) {
+                assertEquals("incoming", json.readTree(message).get("type").asText());
+                break;
+            }
+            assertEquals(BUSY, next.nextText());
+            assertTrue(System.nanoTime() < deadline, "no slot came free");
+        }
     }
 
     @Test
@@ -256,6 +315,7 @@ class PairingsTest {
         phone.binary(bytes(MIB));
         phone.binary(bytes(1));
         phone.awaitClose();
+        assertEquals(StatusCode.MESSAGE_TOO_LARGE, phone.closeCode);
     }
 
     @Test
@@ -279,6 +339,40 @@ class PairingsTest {
     }
 
     @Test
+    void refusalsBlockOnlyTheRefusingPc() throws Exception {
+        String otherId = Ids.pcId();
+        String otherSecret = Ids.secret();
+        store.addPc(otherId, Ids.hash(otherSecret));
+        Peer hostile = control(pcId, secret);
+        Peer other = control(otherId, otherSecret);
+        String ip = "203.0.113.9";
+        for (int i = 0; i < 5; i++) {
+            Peer phone = phone(pcId, ip);
+            hostile.text(new RelayMessage.Refused(incoming(hostile)).json());
+            phone.awaitClose();
+        }
+        assertEquals(429, phoneStatus(pcId, ip), "blocked from the refusing PC");
+        phone(otherId, ip);
+        incoming(other);                                // a shared address still reaches every other PC
+    }
+
+    @Test
+    void expiredRefusalsAreForgotten() throws Exception {
+        Peer control = control(pcId, secret);
+        for (int i = 0; i < 3; i++) {
+            Peer phone = phone(pcId, "192.0.2." + i);
+            control.text(new RelayMessage.Refused(incoming(control)).json());
+            phone.awaitClose();
+        }
+        assertEquals(3, server.pairings().strikeCount());
+        clock.advance(Duration.ofMinutes(11));
+        Peer phone = phone(pcId, "192.0.2.9");
+        control.text(new RelayMessage.Refused(incoming(control)).json());
+        phone.awaitClose();
+        assertEquals(1, server.pairings().strikeCount(), "a refusal after a full block drops the expired entries");
+    }
+
+    @Test
     void pairedRelayedToPhone() throws Exception {
         Peer control = control(pcId, secret);
         Peer phone = phone(pcId, null);
@@ -286,7 +380,10 @@ class PairingsTest {
         control.text(new RelayMessage.Paired(Ids.pcId()).json());     // not this phone's: ignored
         control.text(new RelayMessage.Paired(connId).json());
         assertEquals(PAIRED, phone.nextText());
-        assertNull(phone.got.poll());
+        Peer data = data(pcId, secret, connId);
+        byte[] sentinel = bytes(32);
+        data.binary(sentinel);
+        assertArrayEquals(sentinel, phone.nextBinary(), "one paired only");
     }
 
     @Test
@@ -372,28 +469,29 @@ class PairingsTest {
         return upgradeStatus("/relay/phone/" + id, phoneHeaders(forwardedFor));
     }
 
-    private static ClientUpgradeRequest pcHeaders(String id, String withSecret) {
-        ClientUpgradeRequest request = new ClientUpgradeRequest();
-        request.setHeader("Authorization", "Bearer " + withSecret);
-        request.setHeader("X-Pc-Id", id);
+    private static Map<String, String> pcHeaders(String id, String withSecret) {
+        return Map.of("Authorization", "Bearer " + withSecret, "X-Pc-Id", id);
+    }
+
+    private static Map<String, String> phoneHeaders(String forwardedFor) {
+        return forwardedFor == null ? Map.of() : Map.of("X-Forwarded-For", forwardedFor);
+    }
+
+    private ClientUpgradeRequest request(String path, Map<String, String> headers) {
+        ClientUpgradeRequest request = new ClientUpgradeRequest(uri(path));
+        headers.forEach(request::setHeader);
         return request;
     }
 
-    private static ClientUpgradeRequest phoneHeaders(String forwardedFor) {
-        ClientUpgradeRequest request = new ClientUpgradeRequest();
-        if (forwardedFor != null) request.setHeader("X-Forwarded-For", forwardedFor);
-        return request;
-    }
-
-    private Peer connect(String path, ClientUpgradeRequest request) throws Exception {
+    private Peer connect(String path, Map<String, String> headers) throws Exception {
         Peer peer = new Peer();
-        client.connect(peer, uri(path), request).get(5, TimeUnit.SECONDS);
+        client.connect(peer, request(path, headers)).get(5, TimeUnit.SECONDS);
         return peer;
     }
 
-    private int upgradeStatus(String path, ClientUpgradeRequest request) throws Exception {
+    private int upgradeStatus(String path, Map<String, String> headers) throws Exception {
         try {
-            client.connect(new Peer(), uri(path), request).get(5, TimeUnit.SECONDS);
+            client.connect(new Peer(), request(path, headers)).get(5, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
             return assertInstanceOf(UpgradeException.class, e.getCause()).getResponseStatusCode();
         }

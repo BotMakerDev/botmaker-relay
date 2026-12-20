@@ -67,6 +67,7 @@ final class Pairings implements AutoCloseable {
     private final Map<String, PcLink> links = new HashMap<>();
     private final Map<String, PhoneSocket> phones = new HashMap<>();
     private final Map<String, Strikes> strikes = new HashMap<>();
+    private Instant nextStrikeSweep = Instant.MIN;
 
     Pairings(Store store, Clock clock, Timing timing, String trustedProxy) {
         this.store = store;
@@ -109,7 +110,7 @@ final class Pairings implements AutoCloseable {
                 return null;
             }
             String ip = ClientIp.of(request, trustedProxy);
-            if (blocked(ip) || !phoneLimiter.tryAcquire(ip)) {
+            if (blocked(pcId, ip) || !phoneLimiter.tryAcquire(ip)) {
                 Response.writeError(request, response, callback, HttpStatus.TOO_MANY_REQUESTS_429);
                 return null;
             }
@@ -184,7 +185,7 @@ final class Pairings implements AutoCloseable {
         synchronized (this) {
             phone = phones.get(connId);
             if (phone == null || phone.link != link) return;
-            strike(phone.ip);
+            strike(phone.pcId, phone.ip);
         }
         phone.close(StatusCode.POLICY_VIOLATION, "The PC refused");
     }
@@ -293,17 +294,33 @@ final class Pairings implements AutoCloseable {
 
     // --- refusals ---
 
-    /** A PC's refusals of one client: after {@link #REFUSALS} inside {@link #REFUSAL_BLOCK}, it is blocked as long. */
+    /**
+     * One PC's refusals of one client: after {@link #REFUSALS} inside {@link #REFUSAL_BLOCK}, that client is blocked
+     * from that PC as long. Keyed by PC too, so a hostile PC refusing on purpose cannot lock a shared address (a
+     * mobile carrier's NAT) out of every other PC.
+     */
     private static final class Strikes {
         int count;
         Instant since;
         Instant blockedUntil = Instant.MIN;
+
+        boolean expired(Instant now) {
+            return !now.isBefore(blockedUntil) && (since == null || !now.isBefore(since.plus(REFUSAL_BLOCK)));
+        }
     }
 
-    /** Under the lock. */
-    private void strike(String ip) {
+    private static String strikeKey(String pcId, String ip) {
+        return pcId + ' ' + RateLimiter.key(ip);
+    }
+
+    /** Under the lock. Once a {@link #REFUSAL_BLOCK}, drops the entries that no longer count, so the map stays small. */
+    private void strike(String pcId, String ip) {
         Instant now = clock.instant();
-        Strikes mine = strikes.computeIfAbsent(RateLimiter.key(ip), k -> new Strikes());
+        if (!now.isBefore(nextStrikeSweep)) {
+            strikes.values().removeIf(s -> s.expired(now));
+            nextStrikeSweep = now.plus(REFUSAL_BLOCK);
+        }
+        Strikes mine = strikes.computeIfAbsent(strikeKey(pcId, ip), k -> new Strikes());
         if (mine.since == null || !now.isBefore(mine.since.plus(REFUSAL_BLOCK))) {
             mine.count = 0;
             mine.since = now;
@@ -312,25 +329,27 @@ final class Pairings implements AutoCloseable {
             mine.blockedUntil = now.plus(REFUSAL_BLOCK);
             mine.count = 0;
             mine.since = null;
-            RelayServer.log("phone-blocked", Map.of("minutes", REFUSAL_BLOCK.toMinutes()));
+            RelayServer.log("phone-blocked", Map.of("pcId", pcId, "minutes", REFUSAL_BLOCK.toMinutes()));
         }
     }
 
-    private synchronized boolean blocked(String ip) {
-        Strikes mine = strikes.get(RateLimiter.key(ip));
+    private synchronized boolean blocked(String pcId, String ip) {
+        Strikes mine = strikes.get(strikeKey(pcId, ip));
         return mine != null && clock.instant().isBefore(mine.blockedUntil);
+    }
+
+    /** How many (PC, client) refusal entries are kept. */
+    synchronized int strikeCount() {
+        return strikes.size();
     }
 
     // --- timers ---
 
-    /** Marks every connected PC seen, and forgets refusals that no longer count. */
+    /** Marks every connected PC seen. */
     private void tick() {
         List<String> connected;
         synchronized (this) {
             connected = new ArrayList<>(links.keySet());
-            Instant now = clock.instant();
-            strikes.values().removeIf(s -> !now.isBefore(s.blockedUntil)
-                    && (s.since == null || !now.isBefore(s.since.plus(REFUSAL_BLOCK))));
         }
         connected.forEach(this::seen);
     }

@@ -5,13 +5,15 @@ package com.botmaker.relay;
 
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
+import org.eclipse.jetty.websocket.api.StatusCode;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * One end of a phone-to-PC pipe: a {@link PhoneSocket} or a {@link DataSocket}. A binary frame is ciphertext and
- * goes to the other end unread, byte for byte. A text frame is a relay message: a {@code hello} crosses (it carries
- * the end's key salt), every other text stays here. Closing either end closes the other ({@link Pairings}).
+ * goes to the other end unread, byte for byte. A text frame is a relay message: one {@code hello} crosses (it carries
+ * the end's key salt; a second one closes the end), every other text stays here. Closing either end closes the other ({@link Pairings}).
  * Public, like its two kinds, because Jetty calls the listener methods.
  */
 public abstract sealed class PipeEnd implements Session.Listener.AutoDemanding permits PhoneSocket, DataSocket {
@@ -20,6 +22,7 @@ public abstract sealed class PipeEnd implements Session.Listener.AutoDemanding p
     final String pcId;
     private volatile Session session;
     private volatile PipeEnd peer;
+    private final AtomicBoolean helloSeen = new AtomicBoolean();
 
     PipeEnd(Pairings pairings, String pcId) {
         this.pairings = pairings;
@@ -49,10 +52,22 @@ public abstract sealed class PipeEnd implements Session.Listener.AutoDemanding p
 
     @Override
     public void onWebSocketText(String message) {
-        if (isHello(message)) {
+        if (isHello(message) && firstHello()) {
             PipeEnd to = peer;
             if (to != null) to.sendText(message);
         }
+    }
+
+    /**
+     * True for this end's first {@code hello}. A second one closes this end with 1008 (and so the pair): a text is
+     * forwarded without flow control, so one per end is all a pipe may carry.
+     */
+    boolean firstHello() {
+        if (!helloSeen.compareAndSet(false, true)) {
+            close(StatusCode.POLICY_VIOLATION, "One hello per end");
+            return false;
+        }
+        return true;
     }
 
     @Override

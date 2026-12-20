@@ -64,7 +64,9 @@ public final class PhoneSocket extends PipeEnd {
     public void onWebSocketText(String message) {
         synchronized (this) {
             if (early != null) {
-                if (isHello(message)) hold(message, message.getBytes(StandardCharsets.UTF_8).length);
+                if (isHello(message) && firstHello()) {
+                    hold(message, message.getBytes(StandardCharsets.UTF_8).length);
+                }
                 return;
             }
         }

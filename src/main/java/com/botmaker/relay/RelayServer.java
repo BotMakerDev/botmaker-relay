@@ -103,6 +103,11 @@ public final class RelayServer implements AutoCloseable {
         log("start", Map.of("port", bound.getLocalPort()));
     }
 
+    /** The live pairings, for tests; null when stopped. */
+    synchronized Pairings pairings() {
+        return pairings;
+    }
+
     /** The port actually bound. */
     public synchronized int port() {
         if (connector == null) throw new IllegalStateException("The relay is not started");
