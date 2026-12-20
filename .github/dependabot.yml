@@ -1,0 +1,12 @@
+# Keeps the SHA-pinned actions and the digest-pinned base images fresh: each update is a pull request to review,
+# never a moved tag pulled in silently.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

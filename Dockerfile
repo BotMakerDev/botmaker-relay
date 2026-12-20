@@ -13,9 +13,12 @@
 # The Pilot web build. This default is an empty stage; --build-context pilotweb=<dir> replaces it with the directory.
 FROM scratch AS pilotweb
 
+# Both base images are pinned by digest (the multi-arch index), the tag kept for reading: the image auto-deploys, so a
+# re-pushed tag must not change what it is built from. To update: docker buildx imagetools inspect <image:tag> | grep -m1 Digest
+
 # The build runs on the machine's own platform even for an arm64 image: the jar is the same, and Maven never runs
 # under QEMU.
-FROM --platform=$BUILDPLATFORM maven:3-eclipse-temurin-25 AS build
+FROM --platform=$BUILDPLATFORM maven:3-eclipse-temurin-25@sha256:76d19431f9ac48f100fc7b0ba10590c643816dfbe302edc8edeca954c4772cbd AS build
 WORKDIR /src
 # Dependencies first: this layer is rebuilt only when the pom changes.
 COPY pom.xml .
@@ -26,7 +29,7 @@ RUN mvn -B -q -DskipTests package \
         -DincludeScope=runtime -DoutputDirectory=target/lib \
  && cp target/botmaker-relay-*.jar target/relay.jar
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin relay \
  && mkdir -p /srv/web
 WORKDIR /app
