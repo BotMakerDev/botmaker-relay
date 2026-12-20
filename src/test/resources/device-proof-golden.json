@@ -1,0 +1,14 @@
+{
+  "about": "Device key proof on the relay account socket. key = HKDF-SHA256(ikm = X25519(devicePriv, ePub), salt = ePub || devicePub, info = UTF-8 'botmaker-device-proof-v1', length 32); mac = HMAC-SHA256(key, nonce || UTF-8(deviceId)). deviceId is the empty string when proving a register-device. Keys are the RFC 7748 section 6.1 pair (device = Alice, ephemeral = Bob). Every value is base64url without padding.",
+  "devicePriv": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+  "devicePub": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+  "ePriv": "XasIfmJKikt54X-Lg4AO5m87sSkmGLb9HC-LJ_-I4Os",
+  "ePub": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+  "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "shared": "Sl2dW6TOLeFyjjv0gDUPJeB-IclH0Z4zdvCbPB4WF0I",
+  "key": "iAWiRnxZKij52mlusvwRDDEkAX8mrshOOgI3tFv-TJ4",
+  "proofs": [
+    {"name": "hello-device", "deviceId": "q4ahxk2m7rbn3cwyd5fej6gtpa", "mac": "1vaD5x6JwQK0CblAekA2pos2dPsbG0w1qKrDx6YI9qA"},
+    {"name": "register-device", "deviceId": "", "mac": "QA0v2BEgITeIvPVKe6UEkFQL0he2Cba78CUp_4k0ArQ"}
+  ]
+}

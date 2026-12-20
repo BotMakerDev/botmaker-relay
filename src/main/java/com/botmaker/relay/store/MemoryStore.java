@@ -192,12 +192,15 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized String addDevice(String uid, byte[] publicKey, String name) {
+    public synchronized Optional<String> addDevice(String uid, byte[] publicKey, String name) {
         touchAccount(uid);
+        if (devices.values().stream().filter(d -> d.uid().equals(uid)).count() >= MAX_DEVICES_PER_ACCOUNT) {
+            return Optional.empty();
+        }
         String deviceId = Ids.deviceId();
         Instant now = clock.instant();
         devices.put(deviceId, new Device(uid, name, publicKey.clone(), now, now));
-        return deviceId;
+        return Optional.of(deviceId);
     }
 
     @Override
@@ -284,15 +287,23 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId) {
+    public synchronized List<Map.Entry<String, byte[]>> sealedFor(String uid, String deviceId) {
         Device device = devices.get(deviceId);
         if (device == null || !device.uid().equals(uid)) return List.of();
-        Map<String, Sealed> byPc = sealed.remove(deviceId);
+        Map<String, Sealed> byPc = sealed.get(deviceId);
         if (byPc == null) return List.of();
         return byPc.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .<Map.Entry<String, byte[]>>map(e -> Map.entry(e.getKey(), e.getValue().blob()))
+                .<Map.Entry<String, byte[]>>map(e -> Map.entry(e.getKey(), e.getValue().blob().clone()))
                 .toList();
+    }
+
+    @Override
+    public synchronized boolean ackSealed(String uid, String deviceId, String pcId) {
+        Device device = devices.get(deviceId);
+        if (device == null || !device.uid().equals(uid)) return false;
+        Map<String, Sealed> byPc = sealed.get(deviceId);
+        return byPc != null && byPc.remove(pcId) != null;
     }
 
     @Override

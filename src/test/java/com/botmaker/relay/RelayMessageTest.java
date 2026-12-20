@@ -79,7 +79,28 @@ class RelayMessageTest {
     }
 
     private static final String ID = "abcdefghijklmnopqrstuvwxyz";
-    private static final String KEY = "AAECAwQFBgcICQoLDA0ODw";
+    private static final String KEY = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";   // 32 bytes: an X25519 key
+    private static final String MAC = "1vaD5x6JwQK0CblAekA2pos2dPsbG0w1qKrDx6YI9qA";
+
+    @Test
+    void deviceProofMessages() {
+        for (String json : List.of(
+                "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"" + ID + "\",\"mac\":\"" + MAC + "\"}",
+                "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"\",\"mac\":\"" + MAC + "\"}",
+                "{\"type\":\"pairing-ack\",\"v\":1,\"pcId\":\"" + ID + "\"}")) {
+            assertEquals(json, RelayMessage.parse(json).orElseThrow().json());
+        }
+        for (String json : List.of(
+                "{\"type\":\"device-proof\",\"v\":1,\"mac\":\"" + MAC + "\"}",
+                "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"x\",\"mac\":\"" + MAC + "\"}",
+                "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"\",\"mac\":\"AAECAw\"}",
+                "{\"type\":\"pairing-ack\",\"v\":1}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"AAECAwQFBgcICQoLDA0ODw\",\"name\":\"P\"}")) {
+            assertTrue(RelayMessage.parse(json).isEmpty(), json);
+        }
+        assertEquals("{\"type\":\"device-challenge\",\"v\":1,\"ePub\":\"AQI\",\"nonce\":\"AwQ\"}",
+                new RelayMessage.DeviceChallenge(new byte[]{1, 2}, new byte[]{3, 4}).json());
+    }
 
     @Test
     void accountMessagesFromThePhoneParseAndWriteBackExactly() {

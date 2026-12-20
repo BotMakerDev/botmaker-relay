@@ -80,6 +80,8 @@ class IdTokensTest {
         IdTokens.Verified verified = tokens.verify(sign(good().build())).orElseThrow();
         assertEquals("uid-123", verified.uid());
         assertEquals(NOW.plusSeconds(3600), verified.expires());
+        assertEquals(Instant.ofEpochSecond(NOW.minusSeconds(3600).getEpochSecond()), verified.authTime(),
+                "when the user last signed in");
     }
 
     @Test

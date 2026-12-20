@@ -4,6 +4,7 @@
 package com.botmaker.relay;
 
 import com.botmaker.relay.PairingsTest.Peer;
+import com.botmaker.relay.auth.DeviceProof;
 import com.botmaker.relay.auth.IdTokens;
 import com.botmaker.relay.store.MemoryStore;
 import com.botmaker.relay.store.Store;
@@ -66,7 +67,7 @@ class AccountSocketTest {
     private WebSocketClient client;
 
     @BeforeAll
-    static void keys() throws JOSEException {
+    static void signingKeys() throws JOSEException {
         signingKey = new RSAKeyGenerator(2048).keyID("kid-1").generate();
     }
 
@@ -133,7 +134,7 @@ class AccountSocketTest {
         impostor.text(msg("token", "idToken", token("uid-b", clock.instant().plus(Duration.ofHours(1)))));
         impostor.awaitClose();
         assertEquals(StatusCode.POLICY_VIOLATION, impostor.closeCode, "a token of another account");
-        server.accounts().flush();
+        roundTrip(refreshed);
 
         clock.advance(Duration.ofMinutes(10 + 4));          // T0 + 1 h 4 min: the first token expired 4 min ago
         server.accounts().sweep();
@@ -181,22 +182,95 @@ class AccountSocketTest {
 
     @Test
     void registerDeviceAndListDevices() throws Exception {
-        Peer phone = signedIn("uid-a");
-        byte[] key = bytes(65);
-        phone.text(msg("register-device", "publicKey", b64(key), "name", "Pixel 8"));
-        JsonNode device = node(phone.nextText());
-        assertEquals("device", device.get("type").asText());
-        String deviceId = device.get("deviceId").asText();
+        Phone phone = device("uid-a", "Pixel 8");
         List<Store.DeviceRow> rows = store.devicesOf("uid-a");
         assertEquals(1, rows.size());
-        assertEquals(deviceId, rows.getFirst().deviceId());
-        assertArrayEquals(key, rows.getFirst().publicKey());
+        assertEquals(phone.id, rows.getFirst().deviceId());
+        assertArrayEquals(phone.pub, rows.getFirst().publicKey());
 
-        phone.text(msg("devices"));
-        JsonNode list = node(phone.nextText());
+        phone.peer.text(msg("devices"));
+        JsonNode list = node(phone.peer.nextText());
         assertEquals("devices", list.get("type").asText());
-        assertEquals(deviceId, list.get("list").get(0).get("deviceId").asText());
+        assertEquals(phone.id, list.get("list").get(0).get("deviceId").asText());
         assertEquals("Pixel 8", list.get("list").get(0).get("name").asText());
+    }
+
+    @Test
+    void registerWithoutProofOfTheKeyStoresNothing() throws Exception {
+        Keys keys = keys();
+        Keys other = keys();
+        Peer phone = signedIn("uid-a");
+        phone.text(msg("register-device", "publicKey", b64(keys.pub), "name", "Pixel"));
+        Challenge challenge = challenge(phone);
+        phone.text(msg("device-proof", "deviceId", "", "mac",
+                b64(DeviceProof.deviceMac(other.priv, other.pub, challenge.ePub, challenge.nonce, ""))));
+        phone.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
+        assertTrue(store.devicesOf("uid-a").isEmpty(), "no row before the proof passes");
+    }
+
+    @Test
+    void wrongKeyRefused() throws Exception {
+        Phone real = device("uid-a", "real");
+        Keys attacker = keys();
+        Peer socket = signedIn("uid-a");
+        socket.text(msg("hello-device", "deviceId", real.id));
+        Challenge challenge = challenge(socket);
+        socket.text(msg("device-proof", "deviceId", real.id, "mac",
+                b64(DeviceProof.deviceMac(attacker.priv, attacker.pub, challenge.ePub, challenge.nonce, real.id))));
+        socket.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, socket.closeCode);
+    }
+
+    @Test
+    void replayedProofRefused() throws Exception {
+        Phone phone = device("uid-a", "phone");
+        Peer first = signedIn("uid-a");
+        first.text(msg("hello-device", "deviceId", phone.id));
+        Challenge seen = challenge(first);
+        String proof = msg("device-proof", "deviceId", phone.id, "mac",
+                b64(DeviceProof.deviceMac(phone.priv, phone.pub, seen.ePub, seen.nonce, phone.id)));
+        first.text(proof);
+        first.text(msg("pcs"));
+        assertEquals("pcs", type(first.nextText()), "proved");
+
+        Peer second = signedIn("uid-a");
+        second.text(msg("hello-device", "deviceId", phone.id));
+        challenge(second);
+        second.text(proof);                                  // the first challenge's proof, sent again
+        second.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, second.closeCode);
+
+        first.text(proof);                                   // single use: the challenge is spent
+        first.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, first.closeCode);
+    }
+
+    @Test
+    void challengeExpiresAfterThirtySeconds() throws Exception {
+        Phone phone = device("uid-a", "phone");
+        Peer socket = signedIn("uid-a");
+        socket.text(msg("hello-device", "deviceId", phone.id));
+        Challenge challenge = challenge(socket);
+        clock.advance(Duration.ofSeconds(31));
+        socket.text(msg("device-proof", "deviceId", phone.id, "mac",
+                b64(DeviceProof.deviceMac(phone.priv, phone.pub, challenge.ePub, challenge.nonce, phone.id))));
+        socket.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, socket.closeCode);
+    }
+
+    @Test
+    void elevenDevicesAreTooMany() throws Exception {
+        for (int i = 0; i < 10; i++) device("uid-a", "phone " + i);
+        Keys keys = keys();
+        Peer phone = signedIn("uid-a");
+        phone.text(msg("register-device", "publicKey", b64(keys.pub), "name", "eleventh"));
+        prove(phone, "", keys);
+        JsonNode error = node(phone.nextText());
+        assertEquals("error", error.get("type").asText());
+        assertEquals("register-device", error.get("of").asText());
+        assertEquals("too-many-devices", error.get("reason").asText());
+        assertEquals(10, store.devicesOf("uid-a").size());
     }
 
     @Test
@@ -225,6 +299,24 @@ class AccountSocketTest {
         assertEquals(1, list.get("list").size());
         assertEquals(one.id, list.get("list").get(0).get("deviceId").asText());
         assertEquals(List.of(one.id), store.devicesOf("uid-a").stream().map(Store.DeviceRow::deviceId).toList());
+    }
+
+    @Test
+    void deleteAccountNeedsAFreshSignIn() throws Exception {
+        Phone phone = device("uid-a", "one");
+        clock.advance(Duration.ofMinutes(6));                // signed in 2 min before T0: now 8 min ago
+        phone.peer.text(msg("delete-account"));
+        JsonNode error = node(phone.peer.nextText());
+        assertEquals("error", error.get("type").asText());
+        assertEquals("delete-account", error.get("of").asText());
+        assertEquals("sign-in-again", error.get("reason").asText());
+        assertEquals(1, store.devicesOf("uid-a").size(), "nothing deleted");
+
+        phone.peer.text(msg("token", "idToken", token("uid-a", clock.instant().plus(Duration.ofHours(1)),
+                clock.instant().minusSeconds(30))));
+        phone.peer.text(msg("delete-account"));
+        phone.peer.awaitClose();
+        assertTrue(store.devicesOf("uid-a").isEmpty());
     }
 
     @Test
@@ -315,7 +407,13 @@ class AccountSocketTest {
         assertEquals(pc.id, pairing.get("pcId").asText());
         assertEquals(b64(sealed), pairing.get("sealed").asText());
         assertTrue(store.isApproved(pc.id, joiner.id));
-        assertTrue(store.takeSealed("uid-a", joiner.id).isEmpty(), "delivered, so deleted");
+        assertEquals(1, store.sealedFor("uid-a", joiner.id).size(), "kept until the phone acks it");
+        bystander.peer.text(msg("pairing-ack", "pcId", pc.id));     // another device's ack deletes nothing
+        roundTrip(bystander.peer);
+        assertEquals(1, store.sealedFor("uid-a", joiner.id).size());
+        joiner.peer.text(msg("pairing-ack", "pcId", pc.id));
+        roundTrip(joiner.peer);
+        assertTrue(store.sealedFor("uid-a", joiner.id).isEmpty(), "acked, so deleted");
         for (Phone quiet : List.of(bystander, approver)) {
             quiet.peer.text(msg("devices"));
             assertEquals("devices", type(quiet.peer.nextText()), "nothing came before the sentinel");
@@ -363,43 +461,145 @@ class AccountSocketTest {
     }
 
     @Test
+    void unprovedSocketCannotApprove() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approved = device("uid-a", "approved");
+        store.approve(pc.id, approved.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approved);
+
+        // A socket of the same account names the approved device but never proves its key.
+        Peer posing = signedIn("uid-a");
+        posing.text(msg("hello-device", "deviceId", approved.id));
+        assertEquals("device-challenge", type(posing.nextText()));
+        posing.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertError(posing.nextText(), "approve");
+        posing.text(msg("refuse", "requestId", requestId));
+        assertError(posing.nextText(), "refuse");
+        posing.text(msg("remove-device", "deviceId", joiner.id));
+        assertError(posing.nextText(), "remove-device");
+        posing.text(msg("pairing-ack", "pcId", pc.id));
+        assertError(posing.nextText(), "pairing-ack");
+        assertFalse(store.isApproved(pc.id, joiner.id));
+        assertEquals(2, store.devicesOf("uid-a").size(), "nothing removed");
+
+        approved.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(joiner.peer.nextText()), "the request was left for the real device");
+    }
+
+    @Test
+    void selfApprovalRefused() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone phone = device("uid-a", "phone");
+        store.approve(pc.id, phone.id);
+        String requestId = join(phone, pc);
+        phone.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        JsonNode error = node(phone.peer.nextText());
+        assertEquals("error", error.get("type").asText());
+        assertEquals("self", error.get("reason").asText());
+        phone.peer.text(msg("refuse", "requestId", requestId));
+        assertError(phone.peer.nextText(), "refuse");
+    }
+
+    @Test
     void helloDeviceDeliversWaitingSealedPairings() throws Exception {
         Pc pc = pc("uid-a", "Desk");
-        String deviceId = store.addDevice("uid-a", bytes(65), "Pixel");
+        Keys keys = keys();
+        String deviceId = store.addDevice("uid-a", keys.pub, "Pixel").orElseThrow();
         store.approve(pc.id, deviceId);
         byte[] sealed = bytes(90);
         store.putSealed(pc.id, deviceId, sealed);
 
-        Peer phone = signedIn("uid-a");
-        phone.text(msg("hello-device", "deviceId", deviceId));
+        Peer phone = hello("uid-a", deviceId, keys);
         JsonNode pairing = node(phone.nextText());
         assertEquals("pairing", pairing.get("type").asText());
         assertEquals(pc.id, pairing.get("pcId").asText());
         assertEquals(b64(sealed), pairing.get("sealed").asText());
 
-        Peer again = signedIn("uid-a");
-        again.text(msg("hello-device", "deviceId", deviceId));
-        again.text(msg("pcs"));
-        JsonNode pcs = node(again.nextText());
-        assertEquals("pcs", pcs.get("type").asText(), "taken once only");
+        Peer again = hello("uid-a", deviceId, keys);
+        assertEquals(b64(sealed), node(again.nextText()).get("sealed").asText(), "not acked: sent again");
+        again.text(msg("pairing-ack", "pcId", pc.id));
+        roundTrip(again);
+
+        Peer third = hello("uid-a", deviceId, keys);
+        third.text(msg("pcs"));
+        JsonNode pcs = node(third.nextText());
+        assertEquals("pcs", pcs.get("type").asText(), "acked: gone");
         assertTrue(pcs.get("list").get(0).get("approved").asBoolean());
+    }
+
+    @Test
+    void pairingGoesToTheNewestSocketOfTheDevice() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver);
+        Peer newer = hello("uid-a", joiner.id, new Keys(joiner.priv, joiner.pub));
+
+        approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(newer.nextText()));
+        joiner.peer.text(msg("pcs"));
+        assertEquals("pcs", type(joiner.peer.nextText()), "the older socket got nothing");
     }
 
     // ---- helpers
 
-    private record Phone(Peer peer, String id) {
+    private record Phone(Peer peer, String id, byte[] priv, byte[] pub) {
     }
 
     private record Pc(Peer control, String id) {
     }
 
-    /** A signed-in phone with a new device registered. */
-    private Phone device(String uid, String name) throws Exception {
+    private record Keys(byte[] priv, byte[] pub) {
+    }
+
+    private record Challenge(byte[] ePub, byte[] nonce) {
+    }
+
+    /** Waits until everything the socket sent before has been handled: its messages run in order. */
+    private void roundTrip(Peer peer) throws Exception {
+        peer.text(msg("devices"));
+        assertEquals("devices", type(peer.nextText()));
+    }
+
+    private Keys keys() {
+        byte[] priv = bytes(32);
+        return new Keys(priv, DeviceProof.publicKey(priv));
+    }
+
+    /** Reads the relay's device-challenge. */
+    private Challenge challenge(Peer peer) throws Exception {
+        JsonNode node = node(peer.nextText());
+        assertEquals("device-challenge", node.get("type").asText(), node.toString());
+        return new Challenge(Base64.getUrlDecoder().decode(node.get("ePub").asText()),
+                Base64.getUrlDecoder().decode(node.get("nonce").asText()));
+    }
+
+    /** Answers the relay's challenge for {@code deviceId} ("" when registering) with the device's key. */
+    private void prove(Peer peer, String deviceId, Keys keys) throws Exception {
+        Challenge c = challenge(peer);
+        peer.text(msg("device-proof", "deviceId", deviceId, "mac",
+                b64(DeviceProof.deviceMac(keys.priv, keys.pub, c.ePub, c.nonce, deviceId))));
+    }
+
+    /** A new signed-in socket that says hello as {@code deviceId} and proves its key. */
+    private Peer hello(String uid, String deviceId, Keys keys) throws Exception {
         Peer peer = signedIn(uid);
-        peer.text(msg("register-device", "publicKey", b64(bytes(65)), "name", name));
+        peer.text(msg("hello-device", "deviceId", deviceId));
+        prove(peer, deviceId, keys);
+        return peer;
+    }
+
+    /** A signed-in phone with a new device registered, its key proved. */
+    private Phone device(String uid, String name) throws Exception {
+        Keys keys = keys();
+        Peer peer = signedIn(uid);
+        peer.text(msg("register-device", "publicKey", b64(keys.pub), "name", name));
+        prove(peer, "", keys);
         JsonNode device = node(peer.nextText());
-        assertEquals("device", device.get("type").asText());
-        return new Phone(peer, device.get("deviceId").asText());
+        assertEquals("device", device.get("type").asText(), device.toString());
+        return new Phone(peer, device.get("deviceId").asText(), keys.priv, keys.pub);
     }
 
     /** A registered PC owned by {@code uid}, its control socket open. */
@@ -430,7 +630,7 @@ class AccountSocketTest {
     private Peer signedIn(String uid) throws Exception {
         Peer peer = account();
         peer.text(msg("auth", "idToken", token(uid, clock.instant().plus(Duration.ofHours(1)))));
-        server.accounts().flush();
+        roundTrip(peer);
         return peer;
     }
 
@@ -441,6 +641,10 @@ class AccountSocketTest {
     }
 
     private String token(String uid, Instant expires) throws JOSEException {
+        return token(uid, expires, clock.instant().minusSeconds(120));
+    }
+
+    private String token(String uid, Instant expires, Instant authTime) throws JOSEException {
         Instant now = clock.instant();
         JWTClaimsSet claims = new JWTClaimsSet.Builder()
                 .issuer("https://securetoken.google.com/" + PROJECT)
@@ -448,7 +652,7 @@ class AccountSocketTest {
                 .subject(uid)
                 .issueTime(Date.from(now.minusSeconds(60)))
                 .expirationTime(Date.from(expires))
-                .claim("auth_time", now.minusSeconds(120).getEpochSecond())
+                .claim("auth_time", authTime.getEpochSecond())
                 .build();
         SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID("kid-1").build(), claims);
         jwt.sign(new RSASSASigner(signingKey));

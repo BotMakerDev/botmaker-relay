@@ -153,7 +153,7 @@ class PostgresStoreTest extends AccountStoreContract {
         String pc = Ids.pcId();
         store.addPc(pc, Ids.hash("x"));
         assertTrue(store.claimPc(pc, "u1", "Desk"));
-        String device = store.addDevice("u1", new byte[]{1}, "Phone");
+        String device = store.addDevice("u1", new byte[]{1}, "Phone").orElseThrow();
         store.approve(pc, device);
         PostgresStore second = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                 POSTGRES.getPassword());
@@ -166,7 +166,7 @@ class PostgresStoreTest extends AccountStoreContract {
         String pc = Ids.pcId();
         store.addPc(pc, Ids.hash("x"));
         store.claimPc(pc, "u1", "Desk");
-        String device = store.addDevice("u1", new byte[]{1}, "Phone");
+        String device = store.addDevice("u1", new byte[]{1}, "Phone").orElseThrow();
         store.approve(pc, device);
         store.putSealed(pc, device, new byte[]{7});
         store.addJoin("u1", pc, device);

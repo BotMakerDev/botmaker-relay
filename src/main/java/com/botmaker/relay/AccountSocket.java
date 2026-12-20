@@ -15,7 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * {@code GET /relay/account}: a signed-in phone's account socket. Its first text must be {@code auth} with a Firebase
  * ID token, within {@link AccountHub#AUTH_WAIT}; from then on the socket speaks for that token's {@code uid} only, and,
- * once it sent {@code register-device} or {@code hello-device}, for that one device of the account. Every handler
+ * once it proved a device key after {@code register-device} or {@code hello-device}, for that one device of the
+ * account. Every handler
  * takes the uid from here, never from a message. A text over {@link Pairings#MAX_TEXT} bytes, texts faster than
  * {@link MessageRate} allows, a binary frame, or any message before {@code auth} close it. The work a message asks
  * for runs on {@link AccountHub}'s store threads, in the order the phone sent it. Public because Jetty calls its
@@ -41,8 +42,20 @@ public final class AccountSocket implements Session.Listener.AutoDemanding {
     volatile String uid;
     /** When the last token the phone sent expires. */
     volatile Instant expires;
-    /** The account's device this socket is; null until registered or said hello. */
+    /** When the user last signed in, from the last token verified on this socket. */
+    volatile Instant authTime;
+    /**
+     * The account's device this socket is; null until it proved that device's key (after {@code register-device} or
+     * {@code hello-device}). Every device-scoped message is refused while it is null.
+     */
     volatile String deviceId;
+    /** Order in which sockets proved their device; the newest gets a device's sealed pairings. */
+    volatile long provedSeq;
+    /**
+     * The outstanding device challenge, or null. Single use: taken (set back to null) by the first
+     * {@code device-proof}. Read and written on this socket's store thread only.
+     */
+    volatile AccountHub.PendingProof proof;
     /** True once closed; guarded by the hub's lock, so a late {@code auth} cannot register a dead socket. */
     boolean gone;
 
@@ -60,6 +73,7 @@ public final class AccountSocket implements Session.Listener.AutoDemanding {
 
     @Override
     public void onWebSocketText(String text) {
+        if (closing) return;                            // read on and drop, so the close completes
         if (!rate.tryTake()) {
             RelayServer.log("flood-closed", Map.of("socket", "account"));
             close(StatusCode.POLICY_VIOLATION, "Too many messages");
@@ -105,13 +119,17 @@ public final class AccountSocket implements Session.Listener.AutoDemanding {
      */
     void send(RelayMessage message) {
         Session open = session;
-        if (open == null) return;
+        if (open == null || closing) return;
         if (!answers.send(message.json(), open::sendText)) {
             close(StatusCode.TRY_AGAIN_LATER, "Too many unread answers");
         }
     }
 
+    /** Set once the relay closes the socket: nothing more is sent or handled. */
+    private volatile boolean closing;
+
     void close(int status, String reason) {
+        closing = true;
         Session open = session;
         if (open != null && open.isOpen()) open.close(status, reason, Callback.NOOP);
     }

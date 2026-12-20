@@ -166,7 +166,10 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Phone to relay: add this phone to the account as a new device ({@code publicKey} base64url). */
+    /**
+     * Phone to relay: add this phone to the account as a new device ({@code publicKey}: its raw 32-byte X25519 key,
+     * base64url). Stored only once the phone answered the {@link DeviceChallenge}.
+     */
     record RegisterDevice(String publicKey, String name) implements RelayMessage {
         @Override
         public String json() {
@@ -342,10 +345,44 @@ public sealed interface RelayMessage {
         }
     }
 
+    /**
+     * Relay to phone, after {@code register-device} or {@code hello-device}: prove the device key
+     * ({@link com.botmaker.relay.auth.DeviceProof}) with an ephemeral X25519 key and a nonce, 32 bytes each.
+     */
+    record DeviceChallenge(byte[] ePub, byte[] nonce) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("device-challenge");
+            out.put("ePub", base64(ePub));
+            out.put("nonce", base64(nonce));
+            return out.toString();
+        }
+    }
+
+    /**
+     * Phone to relay: the answer to the outstanding {@link DeviceChallenge}. {@code deviceId} is the device's id after
+     * {@code hello-device}, the empty string after {@code register-device}; {@code mac} is 32 bytes, base64url.
+     */
+    record Proof(String deviceId, String mac) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("device-proof");
+            out.put("deviceId", deviceId);
+            out.put("mac", mac);
+            return out.toString();
+        }
+    }
+
+    /** Phone to relay: the device stored the PC's sealed pairing; the relay deletes its copy. */
+    record PairingAck(String pcId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("pairing-ack", "pcId", pcId);
+        }
+    }
+
     /** A device name's cap, in characters. */
     int MAX_DEVICE_NAME = 64;
-    /** A device public key's cap, in base64url characters (a P-256 point is 87; room for other curves). */
-    int MAX_PUBLIC_KEY = 256;
     /** A sealed pairing's cap, in base64url characters (a pairing is a few hundred bytes). */
     int MAX_SEALED = 4096;
 
@@ -390,12 +427,28 @@ public sealed interface RelayMessage {
             case "devices" -> Optional.of(new Devices());
             case "remove-device" -> id(node, "deviceId").map(RemoveDevice::new);
             case "delete-account" -> Optional.of(new DeleteAccount());
+            case "device-proof" -> proof(node);
+            case "pairing-ack" -> id(node, "pcId").map(PairingAck::new);
             default -> Optional.empty();
         };
     }
 
+    private static Optional<RelayMessage> proof(JsonNode node) {
+        JsonNode deviceId = node.get("deviceId");
+        if (deviceId == null || !deviceId.isTextual()) return Optional.empty();
+        String id = deviceId.textValue();
+        if (!id.isEmpty() && id(node, "deviceId").isEmpty()) return Optional.empty();
+        Optional<String> mac = text(node, "mac").filter(m -> isBytes(m, 32));
+        return mac.map(m -> new Proof(id, m));
+    }
+
+    /** Base64url without padding of exactly {@code n} bytes. */
+    private static boolean isBytes(String value, int n) {
+        return isBase64Url(value, (n * 4 + 2) / 3) && bytes(value).length == n;
+    }
+
     private static Optional<RelayMessage> registerDevice(JsonNode node) {
-        Optional<String> key = text(node, "publicKey").filter(k -> isBase64Url(k, MAX_PUBLIC_KEY));
+        Optional<String> key = text(node, "publicKey").filter(k -> isBytes(k, 32));
         Optional<String> name = text(node, "name").filter(RelayMessage::isDeviceName);
         if (key.isEmpty() || name.isEmpty()) return Optional.empty();
         return Optional.of(new RegisterDevice(key.get(), name.get()));

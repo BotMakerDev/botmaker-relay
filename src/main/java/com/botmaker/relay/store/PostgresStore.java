@@ -342,14 +342,22 @@ public final class PostgresStore implements Store {
         }
     }
 
+    /**
+     * One transaction. The account row is written (and so locked) first, so two adds of one account never pass the
+     * cap together.
+     */
     @Override
-    public String addDevice(String uid, byte[] publicKey, String name) {
+    public Optional<String> addDevice(String uid, byte[] publicKey, String name) {
         String deviceId = Ids.deviceId();
         return tx("Cannot add a device", c -> {
             upsertAccount(c, uid);
+            strings(c, "select uid from pilot.accounts where uid = ? for update", uid);
+            if (count(c, "select count(*) from pilot.devices where uid = ?", uid) >= MAX_DEVICES_PER_ACCOUNT) {
+                return Optional.<String>empty();
+            }
             exec(c, "insert into pilot.devices (device_id, uid, public_key, name) values (?, ?, ?, ?)",
                     deviceId, uid, publicKey, name);
-            return deviceId;
+            return Optional.of(deviceId);
         });
     }
 
@@ -502,22 +510,32 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId) {
+    public List<Map.Entry<String, byte[]>> sealedFor(String uid, String deviceId) {
         try (Slot slot = slot(); Connection c = connect();
              PreparedStatement q = c.prepareStatement(
-                     "delete from pilot.sealed_pairings sp using pilot.devices d "
-                             + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? "
-                             + "returning sp.pc_id, sp.blob")) {
+                     "select sp.pc_id, sp.blob from pilot.sealed_pairings sp "
+                             + "join pilot.devices d on d.device_id = sp.device_id "
+                             + "where d.uid = ? and sp.device_id = ? order by sp.pc_id")) {
             q.setString(1, uid);
             q.setString(2, deviceId);
             List<Map.Entry<String, byte[]>> out = new ArrayList<>();
             try (ResultSet rows = q.executeQuery()) {
                 while (rows.next()) out.add(Map.entry(rows.getString(1), rows.getBytes(2)));
             }
-            out.sort(Map.Entry.comparingByKey());
             return out;
         } catch (SQLException e) {
-            throw new StoreException("Cannot take sealed pairings", e);
+            throw new StoreException("Cannot read sealed pairings", e);
+        }
+    }
+
+    @Override
+    public boolean ackSealed(String uid, String deviceId, String pcId) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            return exec(c, "delete from pilot.sealed_pairings sp using pilot.devices d "
+                    + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? and sp.pc_id = ?",
+                    uid, deviceId, pcId) > 0;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot delete a sealed pairing", e);
         }
     }
 

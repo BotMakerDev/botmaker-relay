@@ -3,6 +3,7 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.auth.DeviceProof;
 import com.botmaker.relay.auth.IdTokens;
 import com.botmaker.relay.store.Store;
 import org.eclipse.jetty.http.HttpStatus;
@@ -28,7 +29,9 @@ import java.util.concurrent.TimeUnit;
  * The live account sockets ({@link AccountSocket}), by {@code uid} and device, and what they ask for. Only routed when
  * the relay has a Firebase project id. Every store call is scoped by the uid the socket's verified token gave, and
  * every device id a message names is checked to be that uid's before it is used; anything of another account is
- * answered {@code error} and changes nothing.
+ * answered {@code error} and changes nothing. A socket speaks for a device only once it proved that device's key
+ * ({@link DeviceProof}): one challenge at a time, single use, {@link #CHALLENGE_TTL} to answer; a bad proof closes it.
+ * Sealed pairings stay stored until the device acks them ({@code pairing-ack}).
  *
  * <p>The store calls run on {@link #STRIPES} store threads of their own, each socket's on one thread, in order, with at
  * most {@link #MAX_IN_FLIGHT} queued per socket; past either bound the message is answered {@code error} with reason
@@ -52,9 +55,23 @@ final class AccountHub implements AutoCloseable {
     static final int MAX_PER_ACCOUNT = 16;
     static final int OPENS_PER_MINUTE = 30;
 
+    /** How long a device challenge may be answered. */
+    static final Duration CHALLENGE_TTL = Duration.ofSeconds(30);
+    /** How recent the sign-in must be for {@code delete-account}. */
+    static final Duration FRESH_SIGN_IN = Duration.ofMinutes(5);
+
     /** A join request this relay told the account about: whose it is, for which PC, from which device. */
     private record Pending(String uid, String pcId, String deviceId, Instant created) {
     }
+
+    /**
+     * A device challenge waiting for its proof: for {@code hello-device}, the device id and its stored key; for
+     * {@code register-device}, a null id and the key and name to store once proved.
+     */
+    record PendingProof(DeviceProof.Challenge challenge, String deviceId, byte[] devicePub, String name) {
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong provedOrder = new java.util.concurrent.atomic.AtomicLong();
 
     private final Store store;
     private final Pairings pairings;
@@ -162,6 +179,7 @@ final class AccountHub implements AutoCloseable {
                 full = mine.size() >= MAX_PER_ACCOUNT;
                 if (!full) {
                     socket.expires = verified.get().expires();
+                    socket.authTime = verified.get().authTime();
                     socket.uid = uid;
                     mine.add(socket);
                 } else if (mine.isEmpty()) {
@@ -191,6 +209,8 @@ final class AccountHub implements AutoCloseable {
             case RelayMessage.Devices m -> run(socket, "devices", () -> devices(socket));
             case RelayMessage.RemoveDevice m -> run(socket, "remove-device", () -> removeDevice(socket, m.deviceId()));
             case RelayMessage.DeleteAccount m -> run(socket, "delete-account", () -> deleteAccount(socket));
+            case RelayMessage.Proof m -> run(socket, "device-proof", () -> proof(socket, m));
+            case RelayMessage.PairingAck m -> run(socket, "pairing-ack", () -> pairingAck(socket, m.pcId()));
             case null, default -> socket.send(new RelayMessage.AccountError("message", "invalid"));
         }
     }
@@ -204,32 +224,112 @@ final class AccountHub implements AutoCloseable {
             return;
         }
         socket.expires = verified.get().expires();
+        socket.authTime = verified.get().authTime();
     }
 
+    /** A new device: the key is stored only once the phone proves it holds its private half ({@link #proof}). */
     private void registerDevice(AccountSocket socket, RelayMessage.RegisterDevice m) {
-        if (socket.deviceId != null) {
-            socket.send(new RelayMessage.AccountError("register-device", "already"));
-            return;
-        }
-        String deviceId = store.addDevice(socket.uid, RelayMessage.bytes(m.publicKey()), m.name());
-        socket.deviceId = deviceId;
-        socket.send(new RelayMessage.Device(deviceId));
+        if (!mayChallenge(socket, "register-device")) return;
+        challenge(socket, new PendingProof(DeviceProof.issue(clock.instant()), null, RelayMessage.bytes(m.publicKey()),
+                m.name()));
     }
 
-    /** The socket is one of the account's devices: it gets the sealed pairings waiting for it. */
+    /** The socket says it is one of the account's devices: it must prove that device's key ({@link #proof}). */
     private void helloDevice(AccountSocket socket, String deviceId) {
-        if (socket.deviceId != null && !socket.deviceId.equals(deviceId)) {
-            socket.send(new RelayMessage.AccountError("hello-device", "already"));
-            return;
-        }
-        if (!owns(socket.uid, deviceId)) {
+        if (!mayChallenge(socket, "hello-device")) return;
+        Optional<Store.DeviceRow> device = deviceOf(socket.uid, deviceId);
+        if (device.isEmpty()) {
             socket.send(new RelayMessage.AccountError("hello-device", "unknown-device"));
             return;
         }
+        challenge(socket, new PendingProof(DeviceProof.issue(clock.instant()), deviceId, device.get().publicKey(),
+                null));
+    }
+
+    /** False, with the error sent, when the socket already is a device or has a live challenge. */
+    private boolean mayChallenge(AccountSocket socket, String of) {
+        if (socket.deviceId != null) {
+            socket.send(new RelayMessage.AccountError(of, "already"));
+            return false;
+        }
+        PendingProof outstanding = socket.proof;
+        if (outstanding != null && !expired(outstanding)) {
+            socket.send(new RelayMessage.AccountError(of, "challenge-pending"));
+            return false;
+        }
+        return true;
+    }
+
+    private void challenge(AccountSocket socket, PendingProof pending) {
+        socket.proof = pending;
+        socket.send(new RelayMessage.DeviceChallenge(pending.challenge().ePub(), pending.challenge().nonce()));
+    }
+
+    private boolean expired(PendingProof pending) {
+        return clock.instant().isAfter(pending.challenge().created().plus(CHALLENGE_TTL));
+    }
+
+    /**
+     * The answer to the socket's challenge. It is spent whatever happens. A missing, expired or wrong proof closes the
+     * socket (1008). A good one makes the socket that device: registered now, or said hello, and then it gets its
+     * waiting sealed pairings.
+     */
+    private void proof(AccountSocket socket, RelayMessage.Proof m) {
+        PendingProof pending = socket.proof;
+        socket.proof = null;
+        String failure = null;
+        if (pending == null) {
+            failure = "NoChallenge";
+        } else if (expired(pending)) {
+            failure = "ChallengeExpired";
+        } else if (!m.deviceId().equals(pending.deviceId() == null ? "" : pending.deviceId())) {
+            failure = "WrongDevice";
+        } else if (!pending.challenge().check(pending.devicePub(), m.deviceId(), RelayMessage.bytes(m.mac()))) {
+            failure = "BadMac";
+        }
+        if (failure != null) {
+            RelayServer.log("device-proof-failed", Map.of("error", failure));
+            socket.close(StatusCode.POLICY_VIOLATION, "Device not proved");
+            return;
+        }
+        String uid = socket.uid;
+        if (pending.deviceId() == null) {
+            Optional<String> added = store.addDevice(uid, pending.devicePub(), pending.name());
+            if (added.isEmpty()) {
+                socket.send(new RelayMessage.AccountError("register-device", "too-many-devices"));
+                return;
+            }
+            proved(socket, added.get());
+            socket.send(new RelayMessage.Device(added.get()));
+            return;
+        }
+        if (deviceOf(uid, pending.deviceId()).isEmpty()) {          // removed while the challenge was out
+            socket.send(new RelayMessage.AccountError("hello-device", "unknown-device"));
+            return;
+        }
+        proved(socket, pending.deviceId());
+        sendSealed(socket);
+    }
+
+    private void proved(AccountSocket socket, String deviceId) {
+        socket.provedSeq = provedOrder.incrementAndGet();
         socket.deviceId = deviceId;
-        for (Map.Entry<String, byte[]> sealed : store.takeSealed(socket.uid, deviceId)) {
+    }
+
+    /** Sends every sealed pairing still waiting for the socket's device; each stays stored until acked. */
+    private void sendSealed(AccountSocket socket) {
+        for (Map.Entry<String, byte[]> sealed : store.sealedFor(socket.uid, socket.deviceId)) {
             socket.send(new RelayMessage.Pairing(sealed.getKey(), sealed.getValue()));
         }
+    }
+
+    /** The proved device stored the PC's pairing: the relay's copy goes. */
+    private void pairingAck(AccountSocket socket, String pcId) {
+        if (socket.deviceId == null) {
+            socket.send(new RelayMessage.AccountError("pairing-ack", "no-device"));
+            return;
+        }
+        store.ackSealed(socket.uid, socket.deviceId, pcId);
     }
 
     private void pcs(AccountSocket socket) {
@@ -295,6 +395,10 @@ final class AccountHub implements AutoCloseable {
             socket.send(new RelayMessage.AccountError(of, "unknown-request"));
             return;
         }
+        if (request.deviceId().equals(deviceId)) {
+            socket.send(new RelayMessage.AccountError(of, "self"));
+            return;
+        }
         if (!store.isApproved(request.pcId(), deviceId)) {
             socket.send(new RelayMessage.AccountError(of, "not-approved"));
             return;
@@ -319,16 +423,18 @@ final class AccountHub implements AutoCloseable {
         }
     }
 
-    /** Hands the device's waiting sealed pairings to one of its live sockets, if any; else they wait in the store. */
+    /**
+     * Sends the device's waiting sealed pairings to its newest proved socket, if any. They stay stored until acked,
+     * and are sent again on its next {@code hello-device}.
+     */
     private void deliverSealed(String uid, String deviceId) {
+        AccountSocket newest = null;
         for (AccountSocket other : socketsOf(uid)) {
-            if (deviceId.equals(other.deviceId)) {
-                for (Map.Entry<String, byte[]> sealed : store.takeSealed(uid, deviceId)) {
-                    other.send(new RelayMessage.Pairing(sealed.getKey(), sealed.getValue()));
-                }
-                return;
+            if (deviceId.equals(other.deviceId) && (newest == null || other.provedSeq > newest.provedSeq)) {
+                newest = other;
             }
         }
+        if (newest != null) sendSealed(newest);
     }
 
     private void devices(AccountSocket socket) {
@@ -368,9 +474,17 @@ final class AccountHub implements AutoCloseable {
         RelayServer.log("device-removed", Map.of("rekeyPcs", rekey.size()));
     }
 
-    /** The account goes, with everything the relay keeps for it; every socket of it closes. */
+    /**
+     * The account goes, with everything the relay keeps for it; every socket of it closes. Only after a fresh sign-in:
+     * the socket's last token must say the user signed in within {@link #FRESH_SIGN_IN}.
+     */
     private void deleteAccount(AccountSocket socket) {
         String uid = socket.uid;
+        Instant signedIn = socket.authTime;
+        if (signedIn == null || clock.instant().isAfter(signedIn.plus(FRESH_SIGN_IN))) {
+            socket.send(new RelayMessage.AccountError("delete-account", "sign-in-again"));
+            return;
+        }
         List<String> released = store.deleteAccount(uid);
         synchronized (this) {
             pending.values().removeIf(p -> p.uid().equals(uid));
@@ -384,7 +498,12 @@ final class AccountHub implements AutoCloseable {
 
     /** True when {@code deviceId} is one of {@code uid}'s devices. */
     private boolean owns(String uid, String deviceId) {
-        return store.devicesOf(uid).stream().anyMatch(d -> d.deviceId().equals(deviceId));
+        return deviceOf(uid, deviceId).isPresent();
+    }
+
+    /** {@code uid}'s device {@code deviceId}, if it is one of theirs. */
+    private Optional<Store.DeviceRow> deviceOf(String uid, String deviceId) {
+        return store.devicesOf(uid).stream().filter(d -> d.deviceId().equals(deviceId)).findFirst();
     }
 
     private synchronized List<AccountSocket> socketsOf(String uid) {

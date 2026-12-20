@@ -60,9 +60,10 @@ public final class IdTokens {
      * A token that passed every rule.
      *
      * @param uid     the Firebase user id ({@code sub}); the account's key in the relay
-     * @param expires when the token stops being valid
+     * @param expires  when the token stops being valid
+     * @param authTime when the user last signed in ({@code auth_time}); a refreshed token keeps the old value
      */
-    public record Verified(String uid, Instant expires) {
+    public record Verified(String uid, Instant expires, Instant authTime) {
     }
 
     private final String projectId;
@@ -155,7 +156,8 @@ public final class IdTokens {
         if (issued == null || expires == null || !(authTime instanceof Number seconds)) return Optional.empty();
         Instant limit = clock.instant().plusSeconds(SKEW_SECONDS);
         if (issued.toInstant().isAfter(limit)) return Optional.empty();
-        if (Instant.ofEpochSecond(seconds.longValue()).isAfter(limit)) return Optional.empty();
-        return Optional.of(new Verified(uid, expires.toInstant()));
+        Instant signedIn = Instant.ofEpochSecond(seconds.longValue());
+        if (signedIn.isAfter(limit)) return Optional.empty();
+        return Optional.of(new Verified(uid, expires.toInstant(), signedIn));
     }
 }

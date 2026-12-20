@@ -88,8 +88,14 @@ public interface Store {
     /** The PCs {@code uid} owns; {@code approved} is true for those {@code deviceId} (one of {@code uid}'s) holds. */
     List<PcRow> pcsOf(String uid, String deviceId);
 
-    /** Adds a device to the account (creating the account row) and returns its new id. */
-    String addDevice(String uid, byte[] publicKey, String name);
+    /** Devices one account may hold, at most. */
+    int MAX_DEVICES_PER_ACCOUNT = 10;
+
+    /**
+     * Adds a device to the account (creating the account row) and returns its new id. Empty, and nothing stored, when
+     * the account already holds {@link #MAX_DEVICES_PER_ACCOUNT} devices (counted under the account row's lock).
+     */
+    Optional<String> addDevice(String uid, byte[] publicKey, String name);
 
     /** The devices of {@code uid}. */
     List<DeviceRow> devicesOf(String uid);
@@ -131,10 +137,16 @@ public interface Store {
     void putSealed(String pcId, String deviceId, byte[] blob);
 
     /**
-     * Returns the sealed pairings (pcId to blob, ordered by pcId) of {@code uid}'s device, and deletes them. Another
-     * account's device id takes nothing and leaves its rows.
+     * The sealed pairings (pcId to blob, ordered by pcId) waiting for {@code uid}'s device; reading deletes nothing (the
+     * device {@link #ackSealed acks} each). Another account's device id reads nothing.
      */
-    List<Map.Entry<String, byte[]>> takeSealed(String uid, String deviceId);
+    List<Map.Entry<String, byte[]>> sealedFor(String uid, String deviceId);
+
+    /**
+     * The device has the PC's sealed pairing: deletes it. True when a row went; scoped by uid, device and PC, so
+     * another account's call deletes nothing.
+     */
+    boolean ackSealed(String uid, String deviceId, String pcId);
 
     /** True when the PC must re-key before the relay routes any phone to it. */
     boolean rekeyDue(String pcId);

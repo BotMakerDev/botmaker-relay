@@ -38,6 +38,11 @@ abstract class AccountStoreContract {
         return java.util.Arrays.stream(ids).sorted().toList();
     }
 
+    /** A new device of {@code uid}; the test expects it under the cap. */
+    private static String device(Store s, String uid, byte[] key, String name) {
+        return s.addDevice(uid, key, name).orElseThrow();
+    }
+
     private String pc(Store s) {
         String pc = Ids.pcId();
         s.addPc(pc, Ids.hash(pc));
@@ -74,7 +79,7 @@ abstract class AccountStoreContract {
         String b = ownedPc(s, "u1", "B");
         String c = ownedPc(s, "u2", "C");
         pc(s);                                           // registered, never claimed
-        String d1 = s.addDevice("u1", KEY, "Phone");
+        String d1 = device(s, "u1", KEY, "Phone");
         s.approve(a, d1);
 
         assertEquals(List.of(new Store.PcRow(a, "A", true), new Store.PcRow(b, "B", false)),
@@ -89,8 +94,8 @@ abstract class AccountStoreContract {
     void approveIsIdempotentAndOnlyWithinOneAccount() {
         Store s = store();
         String a = ownedPc(s, "u1", "A");
-        String mine = s.addDevice("u1", KEY, "Mine");
-        String theirs = s.addDevice("u2", KEY, "Theirs");
+        String mine = device(s, "u1", KEY, "Mine");
+        String theirs = device(s, "u2", KEY, "Theirs");
         s.approve(a, mine);
         s.approve(a, mine);
         assertTrue(s.isApproved(a, mine));
@@ -106,9 +111,9 @@ abstract class AccountStoreContract {
     @Test
     void addDeviceListsPerAccount() {
         Store s = store();
-        String d1 = s.addDevice("u1", new byte[]{9, 8}, "Pixel");
-        String d2 = s.addDevice("u1", KEY, "Galaxy");
-        s.addDevice("u2", KEY, "Other");
+        String d1 = device(s, "u1", new byte[]{9, 8}, "Pixel");
+        String d2 = device(s, "u1", KEY, "Galaxy");
+        device(s, "u2", KEY, "Other");
         assertNotEquals(d1, d2);
         List<Store.DeviceRow> rows = s.devicesOf("u1");
         assertEquals(2, rows.size());
@@ -129,7 +134,7 @@ abstract class AccountStoreContract {
         List<String> pcs = new ArrayList<>();
         for (int i = 0; i < 4; i++) pcs.add(ownedPc(s, "u1", "PC" + i));
         List<String> devices = new ArrayList<>();
-        for (int i = 0; i < 4; i++) devices.add(s.addDevice("u1", KEY, "Phone" + i));
+        for (int i = 0; i < 4; i++) devices.add(device(s, "u1", KEY, "Phone" + i));
 
         Optional<Store.JoinRow> first = s.addJoin("u1", pcs.get(0), devices.get(0));
         assertTrue(first.isPresent());
@@ -159,8 +164,8 @@ abstract class AccountStoreContract {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
         String free = pc(s);
-        String theirs = s.addDevice("u2", KEY, "Theirs");
-        String mine = s.addDevice("u1", KEY, "Mine");
+        String theirs = device(s, "u2", KEY, "Theirs");
+        String mine = device(s, "u1", KEY, "Mine");
         assertTrue(s.addJoin("u2", pc, theirs).isEmpty(), "u2 asks to join u1's PC");
         assertTrue(s.addJoin("u1", pc, theirs).isEmpty(), "u1 names u2's device");
         assertTrue(s.addJoin("u1", free, mine).isEmpty(), "a PC nobody owns");
@@ -175,7 +180,7 @@ abstract class AccountStoreContract {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
         String otherPc = ownedPc(s, "u2", "B");
-        String d = s.addDevice("u1", KEY, "Phone");
+        String d = device(s, "u1", KEY, "Phone");
         Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
 
         assertFalse(s.answerJoin(otherPc, join.requestId(), true), "another PC answers: refused");
@@ -190,7 +195,7 @@ abstract class AccountStoreContract {
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "nothing left to expire");
 
         s.removeDevice("u1", d);
-        String d2 = s.addDevice("u1", KEY, "Other");
+        String d2 = device(s, "u1", KEY, "Other");
         Store.JoinRow second = s.addJoin("u1", pc, d2).orElseThrow();
         assertTrue(s.answerJoin(pc, second.requestId(), false), "a refusal answers too");
         assertFalse(s.isApproved(pc, d2), "a refusal approves nothing");
@@ -201,7 +206,7 @@ abstract class AccountStoreContract {
     void releasePcMarksRekeyDue() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
-        String d = s.addDevice("u1", KEY, "Phone");
+        String d = device(s, "u1", KEY, "Phone");
         s.approve(pc, d);
         assertFalse(s.rekeyDue(pc));
         s.releasePc(pc, "u2");
@@ -212,16 +217,29 @@ abstract class AccountStoreContract {
     }
 
     @Test
-    void takeSealedRefusesAnotherUid() {
+    void sealedRefusesAnotherUid() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
-        String d = s.addDevice("u1", KEY, "One");
-        s.addDevice("u2", KEY, "Theirs");
+        String d = device(s, "u1", KEY, "One");
+        device(s, "u2", KEY, "Theirs");
         s.approve(pc, d);
         s.putSealed(pc, d, new byte[]{1});
-        assertEquals(List.of(), s.takeSealed("u2", d), "another account names the device id: nothing taken");
-        assertEquals(List.of(), s.takeSealed("nobody", d));
-        assertEquals(1, s.takeSealed("u1", d).size(), "the blob was left in place for its owner");
+        assertEquals(List.of(), s.sealedFor("u2", d), "another account names the device id: nothing read");
+        assertEquals(List.of(), s.sealedFor("nobody", d));
+        assertFalse(s.ackSealed("u2", d, pc), "another account cannot delete it");
+        assertFalse(s.ackSealed("nobody", d, pc));
+        assertEquals(1, s.sealedFor("u1", d).size(), "the blob was left in place for its owner");
+    }
+
+    @Test
+    void addDeviceCapsTenPerAccount() {
+        Store s = store();
+        for (int i = 0; i < 10; i++) assertTrue(s.addDevice("u1", KEY, "Phone" + i).isPresent());
+        assertTrue(s.addDevice("u1", KEY, "Eleventh").isEmpty(), "an 11th device of one account");
+        assertEquals(10, s.devicesOf("u1").size(), "nothing stored for the refused one");
+        assertTrue(s.addDevice("u2", KEY, "Other account").isPresent(), "the cap is per account");
+        s.removeDevice("u1", s.devicesOf("u1").getFirst().deviceId());
+        assertTrue(s.addDevice("u1", KEY, "Room again").isPresent(), "a removed device frees its place");
     }
 
     @Test
@@ -230,8 +248,8 @@ abstract class AccountStoreContract {
         String a = ownedPc(s, "u1", "A");
         String b = ownedPc(s, "u1", "B");
         String c = ownedPc(s, "u1", "C");
-        String d1 = s.addDevice("u1", KEY, "One");
-        String d2 = s.addDevice("u1", KEY, "Two");
+        String d1 = device(s, "u1", KEY, "One");
+        String d2 = device(s, "u1", KEY, "Two");
         s.approve(a, d1);
         s.approve(b, d1);
         s.approve(a, d2);
@@ -260,12 +278,12 @@ abstract class AccountStoreContract {
     }
 
     @Test
-    void takeSealedDeletesOnRead() {
+    void sealedStaysUntilAcked() {
         Store s = store();
         String a = ownedPc(s, "u1", "A");
         String b = ownedPc(s, "u1", "B");
-        String d1 = s.addDevice("u1", KEY, "One");
-        String d2 = s.addDevice("u1", KEY, "Two");
+        String d1 = device(s, "u1", KEY, "One");
+        String d2 = device(s, "u1", KEY, "Two");
         s.approve(a, d1);
         s.approve(b, d1);
         s.approve(a, d2);
@@ -275,15 +293,20 @@ abstract class AccountStoreContract {
         s.putSealed(a, d2, new byte[]{4});
         s.putSealed(b, d2, new byte[]{5});               // d2 is not approved for b: nothing stored
 
-        List<Map.Entry<String, byte[]>> taken = s.takeSealed("u1", d1);
-        assertEquals(2, taken.size());
-        for (Map.Entry<String, byte[]> e : taken) {
+        List<Map.Entry<String, byte[]>> read = s.sealedFor("u1", d1);
+        assertEquals(2, read.size());
+        for (Map.Entry<String, byte[]> e : read) {
             assertArrayEquals(e.getKey().equals(a) ? new byte[]{2} : new byte[]{3}, e.getValue());
         }
-        assertEquals(sortedOf(a, b), taken.stream().map(Map.Entry::getKey).toList(), "ordered by PC id");
-        assertEquals(List.of(), s.takeSealed("u1", d1), "deleted on read");
-        assertEquals(1, s.takeSealed("u1", d2).size(), "another device's blobs were untouched");
-        assertEquals(List.of(), s.takeSealed("u1", "no-such-device"));
+        assertEquals(sortedOf(a, b), read.stream().map(Map.Entry::getKey).toList(), "ordered by PC id");
+        assertEquals(2, s.sealedFor("u1", d1).size(), "reading deletes nothing");
+
+        assertFalse(s.ackSealed("u1", d2, b), "d2 has nothing for b");
+        assertTrue(s.ackSealed("u1", d1, a), "acked: deleted");
+        assertFalse(s.ackSealed("u1", d1, a), "a second ack finds nothing");
+        assertEquals(List.of(b), s.sealedFor("u1", d1).stream().map(Map.Entry::getKey).toList());
+        assertEquals(1, s.sealedFor("u1", d2).size(), "another device's blobs were untouched");
+        assertEquals(List.of(), s.sealedFor("u1", "no-such-device"));
     }
 
     @Test
@@ -292,8 +315,8 @@ abstract class AccountStoreContract {
         String a = ownedPc(s, "u1", "A");
         String b = ownedPc(s, "u1", "B");
         String other = ownedPc(s, "u2", "Other");
-        String d = s.addDevice("u1", KEY, "One");
-        String otherDevice = s.addDevice("u2", KEY, "Theirs");
+        String d = device(s, "u1", KEY, "One");
+        String otherDevice = device(s, "u2", KEY, "Theirs");
         s.approve(a, d);
         s.putSealed(a, d, new byte[]{1});
         s.addJoin("u1", b, d);
@@ -302,7 +325,7 @@ abstract class AccountStoreContract {
         assertEquals(sortedOf(a, b), s.deleteAccount("u1").stream().sorted().toList());
         assertEquals(List.of(), s.pcsOf("u1", d));
         assertEquals(List.of(), s.devicesOf("u1"));
-        assertEquals(List.of(), s.takeSealed("u1", d));
+        assertEquals(List.of(), s.sealedFor("u1", d));
         assertTrue(s.rekeyDue(a));
         assertTrue(s.rekeyDue(b));
         assertFalse(s.isApproved(a, d));
@@ -321,7 +344,7 @@ abstract class AccountStoreContract {
     void expireDropsJoinsAfterTenMinutes() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
-        String d = s.addDevice("u1", KEY, "One");
+        String d = device(s, "u1", KEY, "One");
         Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
         assertEquals(0, s.expire(later(Duration.ofMinutes(9))));
         assertEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "still pending at 9 minutes");
@@ -334,12 +357,12 @@ abstract class AccountStoreContract {
     void expireDropsSealedAfterThirtyDays() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
-        String d = s.addDevice("u1", KEY, "One");
+        String d = device(s, "u1", KEY, "One");
         s.approve(pc, d);
         s.putSealed(pc, d, new byte[]{1});
         assertEquals(0, s.expire(later(Duration.ofDays(29))));
         assertEquals(1, s.expire(later(Duration.ofDays(31))));
-        assertEquals(List.of(), s.takeSealed("u1", d));
+        assertEquals(List.of(), s.sealedFor("u1", d));
         assertTrue(s.isApproved(pc, d), "the approval stays; only the blob goes");
     }
 
@@ -347,7 +370,7 @@ abstract class AccountStoreContract {
     void expireDropsAccountsUnseenForTwoYears() {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
-        String d = s.addDevice("u1", KEY, "One");
+        String d = device(s, "u1", KEY, "One");
         s.approve(pc, d);
         assertEquals(0, s.expire(later(Duration.ofDays(2 * 365 - 1))));
         assertEquals(1, s.devicesOf("u1").size());
