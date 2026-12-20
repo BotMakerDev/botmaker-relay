@@ -3,6 +3,11 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.store.PostgresStore;
+import com.botmaker.relay.store.Store;
+
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.concurrent.CountDownLatch;
 
 /** Starts the relay from its environment and runs until the process is stopped. */
@@ -20,7 +25,17 @@ public final class RelayMain {
             System.exit(2);
             return;
         }
-        RelayServer server = new RelayServer(config);
+        String password;
+        try {
+            // Read here and handed to the driver; its content is never logged or printed.
+            password = Files.readString(config.databasePasswordFile()).strip();
+        } catch (IOException e) {
+            System.err.println("Cannot read the database password file " + config.databasePasswordFile());
+            System.exit(2);
+            return;
+        }
+        Store store = new PostgresStore(config.databaseUrl(), config.databaseUser(), password);
+        RelayServer server = new RelayServer(config, store);
         CountDownLatch stopped = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {

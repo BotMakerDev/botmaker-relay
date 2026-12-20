@@ -28,15 +28,24 @@ public record RelayConfig(int port, String databaseUrl, String databaseUser, Pat
 
     /** Reads the configuration from {@code env}; throws {@link IllegalArgumentException} naming what is wrong. */
     public static RelayConfig fromEnv(Map<String, String> env) {
+        int port = number(env, "RELAY_PORT", DEFAULT_PORT);
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("Environment variable RELAY_PORT must be between 0 and 65535");
+        }
+        int totalMbit = number(env, "RELAY_TOTAL_MBIT", DEFAULT_TOTAL_MBIT);
+        if (totalMbit <= 0) {
+            throw new IllegalArgumentException("Environment variable RELAY_TOTAL_MBIT must be above 0");
+        }
+        String fcmKeyFile = optional(env, "RELAY_FCM_KEY_FILE");
+        String trustedProxy = optional(env, "RELAY_TRUSTED_PROXY");
         return new RelayConfig(
-                number(env, "RELAY_PORT", DEFAULT_PORT),
+                port,
                 required(env, "RELAY_DB_URL"),
                 required(env, "RELAY_DB_USER"),
                 Path.of(required(env, "RELAY_DB_PASSWORD_FILE")),
-                optional(env, "RELAY_FCM_KEY_FILE") == null ? null : Path.of(optional(env, "RELAY_FCM_KEY_FILE")),
-                number(env, "RELAY_TOTAL_MBIT", DEFAULT_TOTAL_MBIT),
-                optional(env, "RELAY_TRUSTED_PROXY") == null ? DEFAULT_TRUSTED_PROXY
-                        : optional(env, "RELAY_TRUSTED_PROXY"));
+                fcmKeyFile == null ? null : Path.of(fcmKeyFile),
+                totalMbit,
+                trustedProxy == null ? DEFAULT_TRUSTED_PROXY : trustedProxy);
     }
 
     private static String optional(Map<String, String> env, String name) {

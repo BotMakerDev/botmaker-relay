@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: 2026 LiQiyeDev
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.botmaker.relay.store;
+
+import com.botmaker.relay.Ids;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Runs against a real Postgres 17 in Docker; skipped, not faked, when Docker is not there. */
+@Testcontainers(disabledWithoutDocker = true)
+class PostgresStoreTest {
+
+    @Container
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
+
+    private PostgresStore store;
+
+    @BeforeEach
+    void freshStore() throws SQLException {
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("drop schema if exists pilot cascade");
+        }
+        store = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    @Test
+    void postgresRoundTrip() {
+        String pc = Ids.pcId();
+        byte[] hash = Ids.hash("the-secret");
+        assertFalse(store.checkPc(pc, hash), "unknown PC");
+
+        store.addPc(pc, hash);
+        assertTrue(store.checkPc(pc, hash));
+        assertFalse(store.checkPc(pc, Ids.hash("another-secret")), "wrong secret");
+        assertFalse(store.checkPc(Ids.pcId(), hash), "right secret, other PC");
+
+        assertEquals(List.of(), store.pushTargets(pc));
+        store.addPushTarget(pc, "token-1");
+        store.addPushTarget(pc, "token-2");
+        store.addPushTarget(pc, "token-2");              // the same token again is not a second target
+        assertEquals(List.of("token-1", "token-2"), sorted(store.pushTargets(pc)));
+
+        store.removePushTarget("token-1");
+        assertEquals(List.of("token-2"), store.pushTargets(pc));
+
+        store.addPushTarget(pc, "token-3");
+        store.removePushTargets(pc);
+        assertEquals(List.of(), store.pushTargets(pc));
+        assertTrue(store.checkPc(pc, hash), "removing targets keeps the PC");
+    }
+
+    @Test
+    void aTokenMovesToTheLastPcThatRegisteredIt() {
+        String a = Ids.pcId();
+        String b = Ids.pcId();
+        store.addPc(a, Ids.hash("a"));
+        store.addPc(b, Ids.hash("b"));
+        store.addPushTarget(a, "shared");
+        store.addPushTarget(b, "shared");
+        assertEquals(List.of(), store.pushTargets(a));
+        assertEquals(List.of("shared"), store.pushTargets(b));
+    }
+
+    @Test
+    void deletingAPcDeletesItsPushTargets() throws SQLException {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        store.addPushTarget(pc, "token-1");
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("delete from pilot.pcs where pc_id = '" + pc + "'");
+            var rows = s.executeQuery("select count(*) from pilot.push_targets");
+            rows.next();
+            assertEquals(0, rows.getInt(1), "cascade");
+        }
+    }
+
+    @Test
+    void theSchemaIsAppliedOnceAndKeepsItsRows() {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        PostgresStore second = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword());
+        assertTrue(second.checkPc(pc, Ids.hash("x")));
+    }
+
+    @Test
+    void deleteUnseen90Days() throws SQLException {
+        String old = Ids.pcId();
+        String oldButSeen = Ids.pcId();
+        String fresh = Ids.pcId();
+        for (String pc : List.of(old, oldButSeen, fresh)) store.addPc(pc, Ids.hash(pc));
+        store.addPushTarget(old, "old-token");
+        age(old, 91);
+        age(oldButSeen, 91);
+        store.seen(oldButSeen);                          // seen again: no longer 91 days old
+
+        int deleted = store.deleteUnseenSince(Instant.now().minus(Duration.ofDays(90)));
+
+        assertEquals(1, deleted);
+        assertFalse(store.checkPc(old, Ids.hash(old)));
+        assertEquals(List.of(), store.pushTargets(old), "its targets went with it");
+        assertTrue(store.checkPc(oldButSeen, Ids.hash(oldButSeen)));
+        assertTrue(store.checkPc(fresh, Ids.hash(fresh)));
+        assertEquals(0, store.deleteUnseenSince(Instant.now().minus(Duration.ofDays(90))), "nothing more to delete");
+    }
+
+    private void age(String pc, int days) throws SQLException {
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("update pilot.pcs set last_seen = now() - interval '" + days + " days' where pc_id = '" + pc
+                    + "'");
+        }
+    }
+
+    private static Connection connect() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static List<String> sorted(List<String> list) {
+        return list.stream().sorted().toList();
+    }
+}

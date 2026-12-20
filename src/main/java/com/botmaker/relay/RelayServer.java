@@ -3,6 +3,7 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.store.Store;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.jetty.http.HttpHeader;
@@ -16,25 +17,44 @@ import org.eclipse.jetty.util.Callback;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The relay's one embedded Jetty instance. It binds {@code 127.0.0.1} only: the public side is a reverse proxy
- * (Cloudflare Tunnel, Caddy) on the same machine. For now it answers {@code GET /health}; the sockets come later.
+ * (Cloudflare Tunnel, Caddy) on the same machine. For now it answers {@code GET /health} and
+ * {@code POST /relay/register}; the sockets come later. A daily task deletes the PCs unseen for 90 days.
  */
 public final class RelayServer implements AutoCloseable {
 
     private static final String HOST = "127.0.0.1";
     private static final byte[] HEALTH = "{\"ok\":true,\"v\":1}".getBytes(StandardCharsets.UTF_8);
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Duration UNSEEN_LIMIT = Duration.ofDays(90);
 
     private final RelayConfig config;
+    private final Store store;
+    private final Clock clock;
+    private final RegisterHandler register;
     private Server server;
     private ServerConnector connector;
+    private ScheduledExecutorService cleaner;
 
-    public RelayServer(RelayConfig config) {
+    public RelayServer(RelayConfig config, Store store) {
+        this(config, store, Clock.systemUTC());
+    }
+
+    /** The clock drives the registration limit and the 90-day cutoff; tests pass one they move by hand. */
+    RelayServer(RelayConfig config, Store store, Clock clock) {
         this.config = config;
+        this.store = store;
+        this.clock = clock;
+        this.register = new RegisterHandler(store, config.trustedProxy(), clock);
     }
 
     /** Starts listening on {@code config.port()}; port 0 picks a free one, which {@link #port()} then reports. */
@@ -49,11 +69,21 @@ public final class RelayServer implements AutoCloseable {
         try {
             built.start();
         } catch (Exception e) {
-            built.stop();
+            try {
+                built.stop();
+            } catch (Exception stopFailure) {
+                e.addSuppressed(stopFailure);
+            }
             throw e;
         }
         server = built;
         connector = bound;
+        cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "relay-cleanup");
+            thread.setDaemon(true);
+            return thread;
+        });
+        cleaner.scheduleAtFixedRate(this::cleanup, 0, 1, TimeUnit.DAYS);
         log("start", Map.of("port", bound.getLocalPort()));
     }
 
@@ -67,10 +97,23 @@ public final class RelayServer implements AutoCloseable {
     public synchronized void close() throws Exception {
         if (server == null) return;
         Server stopping = server;
+        ScheduledExecutorService stoppingCleaner = cleaner;
         server = null;
         connector = null;
+        cleaner = null;
+        stoppingCleaner.shutdownNow();
         stopping.stop();
         log("stop", Map.of());
+    }
+
+    /** Deletes the PCs unseen for 90 days. Runs daily; a failure is logged and the next day tries again. */
+    void cleanup() {
+        try {
+            int deleted = store.deleteUnseenSince(clock.instant().minus(UNSEEN_LIMIT));
+            log("cleanup", Map.of("deleted", deleted));
+        } catch (RuntimeException e) {
+            log("cleanup-failed", Map.of("error", e.getClass().getSimpleName()));
+        }
     }
 
     /** One JSON line on stdout: the event, then its fields. Never put a secret or a file's content in {@code fields}. */
@@ -87,11 +130,13 @@ public final class RelayServer implements AutoCloseable {
     }
 
     /** Routes by path; anything unknown is a 404. */
-    private static final class Router extends Handler.Abstract {
+    private final class Router extends Handler.Abstract {
         @Override
         public boolean handle(Request request, Response response, Callback callback) {
             String path = request.getHttpURI().getPath();
-            if ("GET".equals(request.getMethod()) && "/health".equals(path)) {
+            if ("/relay/register".equals(path)) {
+                register.handle(request, response, callback);
+            } else if ("GET".equals(request.getMethod()) && "/health".equals(path)) {
                 response.setStatus(HttpStatus.OK_200);
                 response.getHeaders().put(HttpHeader.CONTENT_TYPE, "application/json");
                 response.write(true, ByteBuffer.wrap(HEALTH), callback);

@@ -3,6 +3,8 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.store.MemoryStore;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -10,6 +12,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,11 +29,16 @@ class RelayServerTest {
 
     private final HttpClient http = HttpClient.newHttpClient();
 
+    @AfterEach
+    void closeClient() {
+        http.close();
+    }
+
     @Test
     void healthAnswersOk() throws Exception {
         RelayConfig config = new RelayConfig(0, "jdbc:postgresql://localhost/relay", "relay",
                 Path.of("/run/secrets/db"), null, 150, "127.0.0.1");
-        try (RelayServer server = new RelayServer(config)) {
+        try (RelayServer server = new RelayServer(config, new MemoryStore(Clock.systemUTC()))) {
             server.start();
             assertTrue(server.port() > 0);
 
@@ -87,6 +95,44 @@ class RelayServerTest {
         env.put("RELAY_PORT", "abc");
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> RelayConfig.fromEnv(env));
         assertTrue(e.getMessage().contains("RELAY_PORT"), e.getMessage());
+    }
+
+    @Test
+    void fromEnvRejectsANumberOutOfRange() {
+        for (Map.Entry<String, String> bad : Map.of(
+                "RELAY_PORT", "65536",
+                "RELAY_TOTAL_MBIT", "0").entrySet()) {
+            assertRejected(bad.getKey(), bad.getValue());
+        }
+        assertRejected("RELAY_PORT", "-1");
+        assertRejected("RELAY_TOTAL_MBIT", "-5");
+        assertEquals(0, configWith("RELAY_PORT", "0").port(), "0 asks for any free port");
+        assertEquals(65535, configWith("RELAY_PORT", "65535").port());
+        assertEquals(1, configWith("RELAY_TOTAL_MBIT", "1").totalMbit());
+    }
+
+    private void assertRejected(String name, String value) {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> configWith(name, value));
+        assertTrue(e.getMessage().contains(name), e.getMessage());
+    }
+
+    private static RelayConfig configWith(String name, String value) {
+        Map<String, String> env = new java.util.HashMap<>(DB);
+        env.put(name, value);
+        return RelayConfig.fromEnv(env);
+    }
+
+    @Test
+    void startFailureLeavesNoServerBehind() throws Exception {
+        try (RelayServer first = new RelayServer(new RelayConfig(0, "u", "u", Path.of("/p"), null, 150, "127.0.0.1"),
+                new MemoryStore(Clock.systemUTC()))) {
+            first.start();
+            RelayConfig taken = new RelayConfig(first.port(), "u", "u", Path.of("/p"), null, 150, "127.0.0.1");
+            try (RelayServer second = new RelayServer(taken, new MemoryStore(Clock.systemUTC()))) {
+                assertThrows(Exception.class, second::start);
+                assertThrows(IllegalStateException.class, second::port);
+            }
+        }
     }
 
     private HttpResponse<String> get(int port, String path) throws Exception {

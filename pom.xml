@@ -26,6 +26,8 @@
         <junit.version>5.10.2</junit.version>
         <jackson.version>2.17.2</jackson.version>
         <jetty.version>12.1.14</jetty.version>
+        <pgjdbc.version>42.7.15</pgjdbc.version>
+        <testcontainers.version>2.0.5</testcontainers.version>
     </properties>
 
     <dependencies>
@@ -39,6 +41,11 @@
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
         </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <version>${pgjdbc.version}</version>
+        </dependency>
         <!-- Jetty logs through SLF4J; this one sends its warnings to stderr, so stdout keeps only the relay's JSON lines. -->
         <dependency>
             <groupId>org.slf4j</groupId>
@@ -51,6 +58,18 @@
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-junit-jupiter</artifactId>
+            <version>${testcontainers.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
