@@ -83,7 +83,7 @@ final class Pairings implements AutoCloseable {
     private final String trustedProxy;
     private final RateLimiter phoneLimiter;
     private final ScheduledExecutorService timer;
-    // The delays are real waits, so the throttles run on the system clock, not the injected one tests move by hand.
+    // The delays are real waits, so the throttles run on System.nanoTime (monotonic), not the clock tests move by hand.
     private final Throttle total;
     private final ScheduledExecutorService pacer;
 
@@ -100,7 +100,7 @@ final class Pairings implements AutoCloseable {
         this.caps = caps;
         this.trustedProxy = trustedProxy;
         this.phoneLimiter = new RateLimiter(PHONES_PER_MINUTE, Duration.ofMinutes(1), clock);
-        this.total = new Throttle(caps.totalBytesPerSecond(), Clock.systemUTC());
+        this.total = new Throttle(caps.totalBytesPerSecond(), System::nanoTime);
         this.pacer = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-pacer");
             thread.setDaemon(true);
@@ -327,7 +327,7 @@ final class Pairings implements AutoCloseable {
 
     /** A new data socket's own bucket. */
     Throttle socketThrottle() {
-        return new Throttle(caps.socketBytesPerSecond(), Clock.systemUTC());
+        return new Throttle(caps.socketBytesPerSecond(), System::nanoTime);
     }
 
     /** Charges {@code bytes} to the total cap; answers how long they must wait. */

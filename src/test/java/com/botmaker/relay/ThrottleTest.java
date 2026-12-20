@@ -6,9 +6,9 @@ package com.botmaker.relay;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -19,7 +19,58 @@ class ThrottleTest {
 
     private static final long MS = 1_000_000L;
 
-    private final MutableClock clock = new MutableClock(Instant.parse("2026-12-20T10:00:00Z"));
+    private final Ticker clock = new Ticker();
+
+    /** A monotonic source a test moves by hand; its origin is arbitrary, like {@link System#nanoTime}. */
+    private static final class Ticker implements LongSupplier {
+        private long nanos = -5_000_000_000_000L;
+
+        void advance(Duration by) {
+            nanos += by.toNanos();
+        }
+
+        @Override
+        public long getAsLong() {
+            return nanos;
+        }
+    }
+
+    @Test
+    void longIdleNeverOverflowsAtTheTotalRate() {
+        Throttle total = new Throttle(18_750_000, clock);       // 150 Mbit/s
+        total.delayNanos(1_000_000);
+        clock.advance(Duration.ofMinutes(10));
+        assertEquals(0, total.delayNanos(1), "a quiet 10 minutes must not leave a debt");
+    }
+
+    @Test
+    void longIdleNeverOverflowsAtTheSocketRate() {
+        Throttle socket = new Throttle(375_000, clock);         // 3 Mbit/s
+        socket.delayNanos(1_000_000);
+        clock.advance(Duration.ofHours(24));
+        assertEquals(0, socket.delayNanos(1));
+    }
+
+    @Test
+    void idleDelayIsBoundedByTheFrameBeyondTheBurst() {
+        long rate = 375_000;
+        for (Duration idle : List.of(Duration.ofSeconds(1), Duration.ofMinutes(10), Duration.ofHours(7),
+                Duration.ofDays(30), Duration.ofDays(3000))) {
+            Throttle throttle = new Throttle(rate, clock);
+            clock.advance(idle);
+            int frame = 2_000_000;
+            long most = (frame - rate) * 1_000_000_000L / rate;
+            assertEquals(most, throttle.delayNanos(frame), 2, "after " + idle);
+        }
+    }
+
+    @Test
+    void aClockThatStandsStillOrJumpsBackGivesNoRefill() {
+        Throttle throttle = new Throttle(1000, clock);
+        assertEquals(0, throttle.delayNanos(1000));
+        clock.advance(Duration.ofSeconds(-5));
+        assertEquals(500 * MS, throttle.delayNanos(500), "no credit for time going back");
+    }
 
     @Test
     void throttleDelaysPastRate() {

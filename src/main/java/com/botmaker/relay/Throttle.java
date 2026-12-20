@@ -3,8 +3,8 @@
 
 package com.botmaker.relay;
 
-import java.time.Clock;
-import java.time.Instant;
+import java.util.Arrays;
+import java.util.function.LongSupplier;
 
 /**
  * A token bucket for a byte rate: a second's worth of bytes may pass at once (the burst), then the rate holds.
@@ -21,7 +21,7 @@ final class Throttle {
     private static final double SATURATED_SHARE = 0.9;
 
     private final long bytesPerSecond;
-    private final Clock clock;
+    private final LongSupplier nanoTime;
 
     // Guarded by this. The tokens go negative when a frame is charged beyond the budget: that is the debt to wait out.
     private double tokens;
@@ -30,19 +30,22 @@ final class Throttle {
     private final long[] charged = new long[SLOTS];
     private final long[] stamps = new long[SLOTS];
 
-    Throttle(long bytesPerSecond, Clock clock) {
+    /** {@code nanoTime} is a monotonic source like {@link System#nanoTime}: only differences mean anything. */
+    Throttle(long bytesPerSecond, LongSupplier nanoTime) {
         if (bytesPerSecond <= 0) throw new IllegalArgumentException("rate must be positive: " + bytesPerSecond);
         this.bytesPerSecond = bytesPerSecond;
-        this.clock = clock;
+        this.nanoTime = nanoTime;
         this.tokens = bytesPerSecond;
-        this.last = now();
+        this.last = nanoTime.getAsLong();
+        Arrays.fill(stamps, Long.MIN_VALUE);
     }
 
     /** Charges {@code bytes}; answers how long they must wait before passing, 0 while within the budget. */
     synchronized long delayNanos(int bytes) {
-        long now = now();
+        long now = nanoTime.getAsLong();
         if (now > last) {
-            tokens = Math.min(bytesPerSecond, tokens + (now - last) * bytesPerSecond / NANOS);
+            // In double, then clamped to the burst: a long product would overflow after minutes of idle.
+            tokens = Math.min(bytesPerSecond, tokens + (double) (now - last) / NANOS * bytesPerSecond);
             last = now;
         }
         tokens -= bytes;
@@ -52,7 +55,7 @@ final class Throttle {
 
     /** Whether the last two seconds carried at least 90 % of the rate. */
     synchronized boolean saturated() {
-        long slot = now() / SLOT_NANOS;
+        long slot = Math.floorDiv(nanoTime.getAsLong(), SLOT_NANOS);
         long sum = 0;
         for (int i = 0; i < SLOTS; i++) {
             if (stamps[i] > slot - SLOTS && stamps[i] <= slot) sum += charged[i];
@@ -62,17 +65,12 @@ final class Throttle {
     }
 
     private void record(long now, int bytes) {
-        long slot = now / SLOT_NANOS;
-        int at = (int) (slot % SLOTS);
+        long slot = Math.floorDiv(now, SLOT_NANOS);
+        int at = (int) Math.floorMod(slot, (long) SLOTS);
         if (stamps[at] != slot) {
             stamps[at] = slot;
             charged[at] = 0;
         }
         charged[at] += bytes;
-    }
-
-    private long now() {
-        Instant instant = clock.instant();
-        return instant.getEpochSecond() * 1_000_000_000L + instant.getNano();
     }
 }

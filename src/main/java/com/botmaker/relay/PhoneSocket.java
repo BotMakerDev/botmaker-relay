@@ -47,17 +47,18 @@ public final class PhoneSocket extends PipeEnd {
     }
 
     @Override
-    void handleBinary(ByteBuffer payload, Callback callback) {
+    void handleBinary(ByteBuffer payload, Callback callback, Runnable next) {
         synchronized (this) {
             if (early != null) {
                 byte[] copy = new byte[payload.remaining()];
                 payload.get(copy);
                 hold(copy, copy.length);
                 callback.succeed();
+                next.run();
                 return;
             }
         }
-        super.handleBinary(payload, callback);
+        super.handleBinary(payload, callback, next);
     }
 
     @Override

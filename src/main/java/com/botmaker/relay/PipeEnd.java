@@ -44,10 +44,7 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
     // once the frame is dealt with: the peer took it and its bandwidth delay passed.
     @Override
     public final void onWebSocketBinary(ByteBuffer payload, Callback callback) {
-        handleBinary(payload, Callback.from(() -> {
-            callback.succeed();
-            demand();
-        }, callback::fail));
+        handleBinary(payload, callback, this::demand);
     }
 
     @Override
@@ -64,11 +61,15 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
         if (open != null) open.demand();
     }
 
-    /** A binary frame arrived: forwards it; completes {@code callback} when the next frame may be read. */
-    void handleBinary(ByteBuffer payload, Callback callback) {
+    /**
+     * A binary frame arrived: forwards it. {@code callback} (the frame's buffer) completes as soon as the peer took
+     * the frame; {@code next}, which lets the next frame be read, runs exactly once, after the bandwidth delay too.
+     */
+    void handleBinary(ByteBuffer payload, Callback callback, Runnable next) {
         PipeEnd to = peer;
         if (to == null) {
             callback.succeed();
+            next.run();
             return;
         }
         // A slow peer, or a sender over its cap, slows the sender. A failed send means the peer is closing, which
@@ -76,13 +77,17 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
         long start = System.nanoTime();
         long delay = pace(payload.remaining());
         to.sendBinary(payload, Callback.from(() -> {
+            callback.succeed();
             long left = delay - (System.nanoTime() - start);
             if (left > 0) {
-                pairings.later(callback::succeed, left);
+                pairings.later(next, left);
             } else {
-                callback.succeed();
+                next.run();
             }
-        }, failure -> callback.succeed()));
+        }, failure -> {
+            callback.succeed();
+            next.run();
+        }));
     }
 
     /**
