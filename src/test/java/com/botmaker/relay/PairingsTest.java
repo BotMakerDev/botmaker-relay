@@ -796,7 +796,8 @@ class PairingsTest {
         phone.awaitClose();
         assertEquals(StatusCode.MESSAGE_TOO_LARGE, phone.closeCode);
         data.awaitClose();
-        control.text(big);
+        // The control socket's cap is larger (room for a rekeyed); past it, it closes too.
+        control.text("{\"type\":\"wake\",\"v\":1,\"pad\":\"" + "x".repeat(PcLink.MAX_TEXT) + "\"}");
         control.awaitClose();
         assertEquals(StatusCode.MESSAGE_TOO_LARGE, control.closeCode);
     }

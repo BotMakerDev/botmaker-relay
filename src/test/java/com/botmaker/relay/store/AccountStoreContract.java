@@ -155,7 +155,7 @@ abstract class AccountStoreContract {
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(0)).isPresent());      // the 10th of the account
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isEmpty(), "an 11th pending request on one account");
 
-        assertTrue(s.answerJoin(pcs.get(0), first.get().requestId(), false));     // refused: the slot is free
+        assertTrue(s.answerJoin(pcs.get(0), first.get().requestId(), false).isPresent());  // refused: slot free
         assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isPresent());
     }
 
@@ -183,21 +183,21 @@ abstract class AccountStoreContract {
         String d = device(s, "u1", KEY, "Phone");
         Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
 
-        assertFalse(s.answerJoin(otherPc, join.requestId(), true), "another PC answers: refused");
-        assertFalse(s.answerJoin(otherPc, join.requestId(), false));
+        assertTrue(s.answerJoin(otherPc, join.requestId(), true).isEmpty(), "another PC answers: refused");
+        assertTrue(s.answerJoin(otherPc, join.requestId(), false).isEmpty());
         assertFalse(s.isApproved(pc, d));
         assertEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "still pending");
-        assertFalse(s.answerJoin(pc, "no-such-request", true), "an unknown request");
+        assertTrue(s.answerJoin(pc, "no-such-request", true).isEmpty(), "an unknown request");
 
-        assertTrue(s.answerJoin(pc, join.requestId(), true), "the right PC approves");
+        assertEquals(Optional.of(d), s.answerJoin(pc, join.requestId(), true), "the right PC approves: the asker");
         assertTrue(s.isApproved(pc, d), "approving records the approval");
-        assertFalse(s.answerJoin(pc, join.requestId(), true), "answered once: the row is gone");
+        assertTrue(s.answerJoin(pc, join.requestId(), true).isEmpty(), "answered once: the row is gone");
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "nothing left to expire");
 
         s.removeDevice("u1", d);
         String d2 = device(s, "u1", KEY, "Other");
         Store.JoinRow second = s.addJoin("u1", pc, d2).orElseThrow();
-        assertTrue(s.answerJoin(pc, second.requestId(), false), "a refusal answers too");
+        assertEquals(Optional.of(d2), s.answerJoin(pc, second.requestId(), false), "a refusal answers too");
         assertFalse(s.isApproved(pc, d2), "a refusal approves nothing");
         assertNotEquals(second.requestId(), s.addJoin("u1", pc, d2).orElseThrow().requestId(), "the row was deleted");
     }
@@ -226,8 +226,9 @@ abstract class AccountStoreContract {
         s.putSealed(pc, d, new byte[]{1});
         assertEquals(List.of(), s.sealedFor("u2", d), "another account names the device id: nothing read");
         assertEquals(List.of(), s.sealedFor("nobody", d));
-        assertFalse(s.ackSealed("u2", d, pc), "another account cannot delete it");
-        assertFalse(s.ackSealed("nobody", d, pc));
+        byte[] stamp = Store.stamp(new byte[]{1});
+        assertFalse(s.ackSealed("u2", d, pc, stamp), "another account cannot delete it");
+        assertFalse(s.ackSealed("nobody", d, pc, stamp));
         assertEquals(1, s.sealedFor("u1", d).size(), "the blob was left in place for its owner");
     }
 
@@ -271,7 +272,7 @@ abstract class AccountStoreContract {
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "its join request went with it");
         assertEquals(List.of(), s.removeDevice("u1", d1), "a second removal is a no-op");
 
-        s.clearRekeyDue(a);
+        assertTrue(s.clearRekeyDue(a, s.rekeyGeneration(a).orElseThrow()));
         assertFalse(s.rekeyDue(a));
         assertTrue(s.rekeyDue(b));
         assertFalse(s.rekeyDue(Ids.pcId()), "an unknown PC is not due");
@@ -301,12 +302,81 @@ abstract class AccountStoreContract {
         assertEquals(sortedOf(a, b), read.stream().map(Map.Entry::getKey).toList(), "ordered by PC id");
         assertEquals(2, s.sealedFor("u1", d1).size(), "reading deletes nothing");
 
-        assertFalse(s.ackSealed("u1", d2, b), "d2 has nothing for b");
-        assertTrue(s.ackSealed("u1", d1, a), "acked: deleted");
-        assertFalse(s.ackSealed("u1", d1, a), "a second ack finds nothing");
+        assertFalse(s.ackSealed("u1", d2, b, Store.stamp(new byte[]{5})), "d2 has nothing for b");
+        assertFalse(s.ackSealed("u1", d1, a, Store.stamp(new byte[]{1})), "the replaced blob's stamp deletes nothing");
+        assertEquals(2, s.sealedFor("u1", d1).size());
+        assertTrue(s.ackSealed("u1", d1, a, Store.stamp(new byte[]{2})), "acked: deleted");
+        assertFalse(s.ackSealed("u1", d1, a, Store.stamp(new byte[]{2})), "a second ack finds nothing");
         assertEquals(List.of(b), s.sealedFor("u1", d1).stream().map(Map.Entry::getKey).toList());
         assertEquals(1, s.sealedFor("u1", d2).size(), "another device's blobs were untouched");
         assertEquals(List.of(), s.sealedFor("u1", "no-such-device"));
+    }
+
+    @Test
+    void joinOfIsScopedToTheUid() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String d = device(s, "u1", new byte[]{9, 8}, "Phone");
+        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
+
+        Store.JoinRow found = s.joinOf("u1", join.requestId()).orElseThrow();
+        assertEquals(pc, found.pcId());
+        assertEquals(d, found.deviceId());
+        assertEquals("Phone", found.deviceName());
+        assertArrayEquals(new byte[]{9, 8}, found.publicKey());
+        assertTrue(s.joinOf("u2", join.requestId()).isEmpty(), "another account sees nothing");
+        assertTrue(s.joinOf("u1", "no-such-request").isEmpty());
+
+        s.expire(later(Duration.ofMinutes(11)));
+        assertTrue(s.joinOf("u1", join.requestId()).isEmpty(), "expired");
+    }
+
+    @Test
+    void ownerAndApprovedDevicesOfAPc() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String free = pc(s);
+        String d1 = device(s, "u1", new byte[]{1}, "One");
+        String d2 = device(s, "u1", new byte[]{2}, "Two");
+        device(s, "u1", new byte[]{3}, "Not approved");
+        s.approve(pc, d1);
+        s.approve(pc, d2);
+
+        assertEquals(Optional.of("u1"), s.ownerOf(pc));
+        assertEquals(Optional.empty(), s.ownerOf(free));
+        assertEquals(Optional.empty(), s.ownerOf(Ids.pcId()));
+        List<Store.DeviceRow> approved = s.approvedDevices(pc).stream()
+                .sorted(Comparator.comparing(Store.DeviceRow::deviceId)).toList();
+        assertEquals(sortedOf(d1, d2), approved.stream().map(Store.DeviceRow::deviceId).toList());
+        for (Store.DeviceRow row : approved) {
+            assertArrayEquals(row.deviceId().equals(d1) ? new byte[]{1} : new byte[]{2}, row.publicKey());
+        }
+        assertEquals(List.of(), s.approvedDevices(free));
+        s.releasePc(pc, "u1");
+        assertEquals(List.of(), s.approvedDevices(pc), "released: no approvals");
+    }
+
+    @Test
+    void rekeyGenerationGuardsTheClear() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String d1 = device(s, "u1", KEY, "One");
+        String d2 = device(s, "u1", KEY, "Two");
+        s.approve(pc, d1);
+        s.approve(pc, d2);
+        assertTrue(s.rekeyGeneration(pc).isEmpty());
+
+        s.removeDevice("u1", d1);
+        long first = s.rekeyGeneration(pc).orElseThrow();
+        s.removeDevice("u1", d2);                        // removed again while the first re-key is under way
+        long second = s.rekeyGeneration(pc).orElseThrow();
+        assertNotEquals(first, second);
+        assertFalse(s.clearRekeyDue(pc, first), "a re-key that began before the last removal clears nothing");
+        assertTrue(s.rekeyDue(pc));
+        assertTrue(s.clearRekeyDue(pc, second));
+        assertFalse(s.rekeyDue(pc));
+        assertFalse(s.clearRekeyDue(pc, second), "not due any more");
+        assertFalse(s.clearRekeyDue(Ids.pcId(), 0));
     }
 
     @Test

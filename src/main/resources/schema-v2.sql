@@ -17,6 +17,8 @@ create table if not exists pilot.accounts (
 alter table pilot.pcs add column if not exists owner_uid text;
 alter table pilot.pcs add column if not exists name text;
 alter table pilot.pcs add column if not exists rekey_due boolean not null default false;
+-- Bumped each time rekey_due is set: a re-key clears the mark only if no removal marked it again meanwhile.
+alter table pilot.pcs add column if not exists rekey_gen bigint not null default 0;
 
 create index if not exists pcs_owner_uid on pilot.pcs (owner_uid) where owner_uid is not null;
 

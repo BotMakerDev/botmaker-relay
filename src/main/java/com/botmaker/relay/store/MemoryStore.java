@@ -140,7 +140,13 @@ public final class MemoryStore implements Store {
     private final Map<String, Instant> accounts = new LinkedHashMap<>();       // uid -> last seen
     private final Map<String, String> owners = new HashMap<>();                // pcId -> uid
     private final Map<String, String> pcNames = new HashMap<>();
-    private final Set<String> rekey = new HashSet<>();
+    private final Map<String, Long> rekey = new HashMap<>();                   // pcId -> generation, while due
+    private long rekeyGenerations;
+
+    /** Marks the PC {@code rekey_due} with a new generation. */
+    private void markRekey(String pcId) {
+        rekey.put(pcId, ++rekeyGenerations);
+    }
     private final Map<String, Device> devices = new LinkedHashMap<>();         // deviceId -> device
     private final Map<String, Set<String>> approvals = new HashMap<>();        // pcId -> deviceIds
     private final Map<String, Join> joins = new LinkedHashMap<>();             // requestId -> join
@@ -168,7 +174,7 @@ public final class MemoryStore implements Store {
         owners.remove(pcId);
         pcNames.remove(pcId);
         dropPcTies(pcId);
-        rekey.add(pcId);
+        markRekey(pcId);
     }
 
     /** A PC with no owner holds no approvals, join requests or sealed pairings. */
@@ -221,7 +227,7 @@ public final class MemoryStore implements Store {
                 .map(Map.Entry::getKey)
                 .toList();
         forgetDevice(deviceId);
-        rekey.addAll(pcIds);
+        pcIds.forEach(this::markRekey);
         return pcIds;
     }
 
@@ -270,14 +276,14 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized boolean answerJoin(String pcId, String requestId, boolean approved) {
+    public synchronized Optional<String> answerJoin(String pcId, String requestId, boolean approved) {
         Join join = joins.get(requestId);
         if (join == null || !join.pcId().equals(pcId) || !join.created().isAfter(clock.instant().minus(JOIN_TTL))) {
-            return false;
+            return Optional.empty();
         }
         joins.remove(requestId);
         if (approved) approve(pcId, join.deviceId());
-        return true;
+        return Optional.of(join.deviceId());
     }
 
     @Override
@@ -299,21 +305,54 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized boolean ackSealed(String uid, String deviceId, String pcId) {
+    public synchronized boolean ackSealed(String uid, String deviceId, String pcId, byte[] stamp) {
         Device device = devices.get(deviceId);
         if (device == null || !device.uid().equals(uid)) return false;
         Map<String, Sealed> byPc = sealed.get(deviceId);
-        return byPc != null && byPc.remove(pcId) != null;
+        Sealed held = byPc == null ? null : byPc.get(pcId);
+        if (held == null || !MessageDigest.isEqual(Store.stamp(held.blob()), stamp)) return false;
+        byPc.remove(pcId);
+        return true;
     }
 
     @Override
-    public synchronized boolean rekeyDue(String pcId) {
-        return rekey.contains(pcId);
+    public synchronized java.util.OptionalLong rekeyGeneration(String pcId) {
+        Long generation = rekey.get(pcId);
+        return generation == null ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(generation);
     }
 
     @Override
-    public synchronized void clearRekeyDue(String pcId) {
-        rekey.remove(pcId);
+    public synchronized boolean clearRekeyDue(String pcId, long generation) {
+        return rekey.remove(pcId, generation);
+    }
+
+    @Override
+    public synchronized Optional<JoinRow> joinOf(String uid, String requestId) {
+        Join join = joins.get(requestId);
+        if (join == null || !join.created().isAfter(clock.instant().minus(JOIN_TTL))) return Optional.empty();
+        Device device = devices.get(join.deviceId());
+        if (device == null || !device.uid().equals(uid) || !uid.equals(owners.get(join.pcId()))) {
+            return Optional.empty();
+        }
+        return Optional.of(row(join, device));
+    }
+
+    @Override
+    public synchronized Optional<String> ownerOf(String pcId) {
+        return Optional.ofNullable(owners.get(pcId));
+    }
+
+    @Override
+    public synchronized List<DeviceRow> approvedDevices(String pcId) {
+        String owner = owners.get(pcId);
+        if (owner == null) return List.of();
+        return approvals.getOrDefault(pcId, Set.of()).stream()
+                .sorted()
+                .map(id -> Map.entry(id, devices.get(id)))
+                .filter(e -> e.getValue() != null && e.getValue().uid().equals(owner))
+                .map(e -> new DeviceRow(e.getKey(), e.getValue().name(), e.getValue().publicKey().clone(),
+                        e.getValue().lastSeen()))
+                .toList();
     }
 
     @Override
@@ -334,7 +373,7 @@ public final class MemoryStore implements Store {
             owners.remove(pcId);
             pcNames.remove(pcId);
             dropPcTies(pcId);
-            rekey.add(pcId);
+            markRekey(pcId);
         }
         return pcIds;
     }

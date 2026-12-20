@@ -124,17 +124,46 @@ public interface Store {
     Optional<JoinRow> addJoin(String uid, String pcId, String deviceId);
 
     /**
-     * Answers a join request of the PC {@code pcId}, and deletes it (approved or refused). {@code approved} also
-     * records the approval, like {@link #approve}; the caller then {@link #putSealed puts} the sealed pairing. False,
-     * and nothing changed, when the request does not exist or belongs to another PC.
+     * Answers a live join request of the PC {@code pcId}, and deletes it (approved or refused). {@code approved} also
+     * records the approval, like {@link #approve}; the caller then {@link #putSealed puts} the sealed pairing. Returns
+     * the asking device's id; empty, and nothing changed, when the request does not exist, expired, or belongs to
+     * another PC.
      */
-    boolean answerJoin(String pcId, String requestId, boolean approved);
+    Optional<String> answerJoin(String pcId, String requestId, boolean approved);
+
+    /**
+     * A live join request of {@code uid}'s (its device and its PC are both {@code uid}'s); empty for another account's
+     * request, an unknown or an expired one. Lets an answer find its request after a relay restart.
+     */
+    Optional<JoinRow> joinOf(String uid, String requestId);
+
+    /** The uid that owns the PC; empty when nobody does or the PC is unknown. */
+    Optional<String> ownerOf(String pcId);
+
+    /** The devices approved for the PC that belong to its owner (only those may get its sealed pairings). */
+    List<DeviceRow> approvedDevices(String pcId);
 
     /**
      * Keeps the sealed pairing for a device (a newer one replaces the older). Only for a device already
      * {@link #approve approved} for the PC; any other pair is ignored.
      */
     void putSealed(String pcId, String deviceId, byte[] blob);
+
+    /** Bytes of a {@link #stamp}. */
+    int STAMP_BYTES = 16;
+
+    /**
+     * Names one exact sealed blob: the first {@value #STAMP_BYTES} bytes of its SHA-256. The relay sends it with the
+     * blob and the phone echoes it in its ack, so an ack of an older blob never deletes a newer one.
+     */
+    static byte[] stamp(byte[] blob) {
+        try {
+            return java.util.Arrays.copyOf(java.security.MessageDigest.getInstance("SHA-256").digest(blob),
+                    STAMP_BYTES);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is missing", e);
+        }
+    }
 
     /**
      * The sealed pairings (pcId to blob, ordered by pcId) waiting for {@code uid}'s device; reading deletes nothing (the
@@ -143,16 +172,28 @@ public interface Store {
     List<Map.Entry<String, byte[]>> sealedFor(String uid, String deviceId);
 
     /**
-     * The device has the PC's sealed pairing: deletes it. True when a row went; scoped by uid, device and PC, so
-     * another account's call deletes nothing.
+     * The device has the PC's sealed pairing whose {@link #stamp} is {@code stamp}: deletes it. True when a row went;
+     * scoped by uid, device and PC, so another account's call deletes nothing, and a stamp of another blob (an older
+     * one the newer replaced) deletes nothing.
      */
-    boolean ackSealed(String uid, String deviceId, String pcId);
+    boolean ackSealed(String uid, String deviceId, String pcId, byte[] stamp);
 
     /** True when the PC must re-key before the relay routes any phone to it. */
-    boolean rekeyDue(String pcId);
+    default boolean rekeyDue(String pcId) {
+        return rekeyGeneration(pcId).isPresent();
+    }
 
-    /** The PC has re-keyed. */
-    void clearRekeyDue(String pcId);
+    /**
+     * While the PC must re-key: a number that changes each time it is marked again (a removal, a release). Empty when
+     * no re-key is due or the PC is unknown.
+     */
+    java.util.OptionalLong rekeyGeneration(String pcId);
+
+    /**
+     * The PC has re-keyed for the mark {@code generation} it read before: clears the mark, only if it was not marked
+     * again meanwhile. True when cleared.
+     */
+    boolean clearRekeyDue(String pcId, long generation);
 
     /**
      * Deletes the account with its devices, approvals, join requests and sealed pairings; releases its PCs and marks

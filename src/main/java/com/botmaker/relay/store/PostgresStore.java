@@ -222,6 +222,8 @@ public final class PostgresStore implements Store {
 
     /** The age after which a join request is dead; the rows go at {@link #expire}, but they stop counting at once. */
     private static final String JOIN_LIVE = "created > now() - interval '10 minutes'";
+    /** The SET clause that marks a PC {@code rekey_due} with a new generation. */
+    private static final String MARK_REKEY = "rekey_due = true, rekey_gen = rekey_gen + 1";
     private static final int MAX_JOINS_PER_PC = 3;
     private static final int MAX_JOINS_PER_ACCOUNT = 10;
 
@@ -308,8 +310,8 @@ public final class PostgresStore implements Store {
     @Override
     public void releasePc(String pcId, String uid) {
         tx("Cannot release a PC", c -> {
-            int released = exec(c, "update pilot.pcs set owner_uid = null, name = null, rekey_due = true "
-                    + "where pc_id = ? and owner_uid = ?", pcId, uid);
+            int released = exec(c, "update pilot.pcs set owner_uid = null, name = null, " + MARK_REKEY
+                    + " where pc_id = ? and owner_uid = ?", pcId, uid);
             if (released > 0) dropPcTies(c, pcId);
             return null;
         });
@@ -391,7 +393,7 @@ public final class PostgresStore implements Store {
             }
             if (!pcIds.isEmpty()) {
                 try (PreparedStatement q = c.prepareStatement(
-                        "update pilot.pcs set rekey_due = true where pc_id = any (?)")) {
+                        "update pilot.pcs set " + MARK_REKEY + " where pc_id = any (?)")) {
                     q.setArray(1, c.createArrayOf("text", pcIds.toArray()));
                     q.executeUpdate();
                 }
@@ -491,14 +493,64 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public boolean answerJoin(String pcId, String requestId, boolean approved) {
+    public Optional<String> answerJoin(String pcId, String requestId, boolean approved) {
         return tx("Cannot answer a join request", c -> {
             List<String> devices = strings(c, "delete from pilot.join_requests where id = ? and pc_id = ? and "
                     + JOIN_LIVE + " returning device_id", requestId, pcId);
-            if (devices.isEmpty()) return false;
+            if (devices.isEmpty()) return Optional.<String>empty();
             if (approved) approveIn(c, pcId, devices.get(0));
-            return true;
+            return Optional.of(devices.get(0));
         });
+    }
+
+    @Override
+    public Optional<JoinRow> joinOf(String uid, String requestId) {
+        String sql = "select r.pc_id, r.device_id, d.name, d.public_key, r.created from pilot.join_requests r "
+                + "join pilot.devices d on d.device_id = r.device_id "
+                + "join pilot.pcs p on p.pc_id = r.pc_id and p.owner_uid = d.uid "
+                + "where r.id = ? and d.uid = ? and r." + JOIN_LIVE;
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, requestId, uid);
+            try (ResultSet rows = q.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                return Optional.of(new JoinRow(requestId, rows.getString(1), rows.getString(2), rows.getString(3),
+                        rows.getBytes(4), rows.getTimestamp(5).toInstant()));
+            }
+        } catch (SQLException e) {
+            throw new StoreException("Cannot read a join request", e);
+        }
+    }
+
+    @Override
+    public Optional<String> ownerOf(String pcId) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            List<String> owner = strings(c, "select owner_uid from pilot.pcs where pc_id = ? and owner_uid is not null",
+                    pcId);
+            return owner.isEmpty() ? Optional.empty() : Optional.of(owner.get(0));
+        } catch (SQLException e) {
+            throw new StoreException("Cannot read a PC", e);
+        }
+    }
+
+    @Override
+    public List<DeviceRow> approvedDevices(String pcId) {
+        String sql = "select d.device_id, d.name, d.public_key, d.last_seen from pilot.device_approvals a "
+                + "join pilot.devices d on d.device_id = a.device_id "
+                + "join pilot.pcs p on p.pc_id = a.pc_id and p.owner_uid = d.uid "
+                + "where a.pc_id = ? order by d.device_id";
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+            q.setString(1, pcId);
+            List<DeviceRow> out = new ArrayList<>();
+            try (ResultSet rows = q.executeQuery()) {
+                while (rows.next()) {
+                    out.add(new DeviceRow(rows.getString(1), rows.getString(2), rows.getBytes(3),
+                            rows.getTimestamp(4).toInstant()));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot list approved devices", e);
+        }
     }
 
     @Override
@@ -529,28 +581,39 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public boolean ackSealed(String uid, String deviceId, String pcId) {
+    public boolean ackSealed(String uid, String deviceId, String pcId, byte[] stamp) {
         try (Slot slot = slot(); Connection c = connect()) {
             return exec(c, "delete from pilot.sealed_pairings sp using pilot.devices d "
-                    + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? and sp.pc_id = ?",
-                    uid, deviceId, pcId) > 0;
+                    + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? and sp.pc_id = ? "
+                    + "and substring(sha256(sp.blob) from 1 for " + STAMP_BYTES + ") = ?",
+                    uid, deviceId, pcId, stamp) > 0;
         } catch (SQLException e) {
             throw new StoreException("Cannot delete a sealed pairing", e);
         }
     }
 
     @Override
-    public boolean rekeyDue(String pcId) {
-        try (Slot slot = slot(); Connection c = connect()) {
-            return exists(c, "select rekey_due from pilot.pcs where pc_id = ?", pcId);
+    public java.util.OptionalLong rekeyGeneration(String pcId) {
+        try (Slot slot = slot(); Connection c = connect();
+             PreparedStatement q = c.prepareStatement(
+                     "select rekey_gen from pilot.pcs where pc_id = ? and rekey_due")) {
+            q.setString(1, pcId);
+            try (ResultSet rows = q.executeQuery()) {
+                return rows.next() ? java.util.OptionalLong.of(rows.getLong(1)) : java.util.OptionalLong.empty();
+            }
         } catch (SQLException e) {
             throw new StoreException("Cannot read a PC", e);
         }
     }
 
     @Override
-    public void clearRekeyDue(String pcId) {
-        update("update pilot.pcs set rekey_due = false where pc_id = ?", pcId);
+    public boolean clearRekeyDue(String pcId, long generation) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            return exec(c, "update pilot.pcs set rekey_due = false where pc_id = ? and rekey_due and rekey_gen = ?",
+                    pcId, generation) > 0;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot write to the database", e);
+        }
     }
 
     @Override
@@ -564,8 +627,8 @@ public final class PostgresStore implements Store {
 
     /** Frees every PC matching the condition and marks it {@code rekey_due}; returns their ids. */
     private static List<String> releaseOwnedBy(Connection c, String condition, Object... params) throws SQLException {
-        List<String> pcIds = strings(c, "update pilot.pcs set owner_uid = null, name = null, rekey_due = true "
-                + "where " + condition + " returning pc_id", params);
+        List<String> pcIds = strings(c, "update pilot.pcs set owner_uid = null, name = null, " + MARK_REKEY
+                + " where " + condition + " returning pc_id", params);
         for (String pcId : pcIds) dropPcTies(c, pcId);
         return pcIds;
     }

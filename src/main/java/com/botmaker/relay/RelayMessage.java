@@ -298,13 +298,18 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Relay to the device it is sealed to: a pairing (a join answered, or one waiting since it was offline). */
+    /**
+     * Relay to the device it is sealed to: a pairing (a join answered, a re-key, or one waiting since it was offline).
+     * {@code stamp} names this exact blob ({@link com.botmaker.relay.store.Store#stamp}); the phone echoes it in its
+     * {@link PairingAck}.
+     */
     record Pairing(String pcId, byte[] sealed) implements RelayMessage {
         @Override
         public String json() {
             ObjectNode out = start("pairing");
             out.put("pcId", pcId);
             out.put("sealed", base64(sealed));
+            out.put("stamp", base64(com.botmaker.relay.store.Store.stamp(sealed)));
             return out.toString();
         }
     }
@@ -373,11 +378,102 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Phone to relay: the device stored the PC's sealed pairing; the relay deletes its copy. */
-    record PairingAck(String pcId) implements RelayMessage {
+    /**
+     * Phone to relay: the device stored the PC's sealed pairing named by {@code stamp} (the {@link Pairing}'s, 16 bytes
+     * base64url); the relay deletes its copy, unless a newer blob replaced it meanwhile.
+     */
+    record PairingAck(String pcId, String stamp) implements RelayMessage {
         @Override
         public String json() {
-            return write("pairing-ack", "pcId", pcId);
+            ObjectNode out = start("pairing-ack");
+            out.put("pcId", pcId);
+            out.put("stamp", stamp);
+            return out.toString();
+        }
+    }
+
+    // ---- Account messages on the PC control socket ({@code /relay/pc}). The PC is the pcId it proved with its secret.
+
+    /**
+     * PC to relay: make the signed-in account ({@code idToken}, a Firebase ID token) this PC's owner, named
+     * {@code name}. Answered {@link Claimed} or {@link ClaimRefused}.
+     */
+    record Claim(String idToken, String name) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("claim");
+            out.put("idToken", idToken);
+            out.put("name", name);
+            return out.toString();
+        }
+    }
+
+    /** PC to relay: this PC leaves its owner's account; it must then re-key ({@link RekeyDue}). */
+    record Release() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("release", null, null);
+        }
+    }
+
+    /**
+     * PC to relay: the owner's device {@code deviceId} proved over a QR pipe that it holds this PC's pairing, signed in
+     * as {@code idToken}'s account. Recorded only when that account owns the PC and the device.
+     */
+    record DeviceApproved(String deviceId, String idToken) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("device-approved");
+            out.put("deviceId", deviceId);
+            out.put("idToken", idToken);
+            return out.toString();
+        }
+    }
+
+    /** PC to relay, after {@link RekeyDue}: the new pairing sealed to each approved device (base64url blobs). */
+    record Rekeyed(java.util.List<Entry> sealed) implements RelayMessage {
+        public record Entry(String deviceId, String blob) {
+        }
+
+        @Override
+        public String json() {
+            ObjectNode out = start("rekeyed");
+            var array = out.putArray("sealed");
+            for (Entry e : sealed) array.addObject().put("deviceId", e.deviceId()).put("blob", e.blob());
+            return out.toString();
+        }
+    }
+
+    /** Relay to PC: the claim worked; the account owns this PC. */
+    record Claimed() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("claimed", null, null);
+        }
+    }
+
+    /** Relay to PC: the claim was refused: {@code owned}, {@code bad-token} or {@code accounts-off}. */
+    record ClaimRefused(String reason) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("claim-refused", "reason", reason);
+        }
+    }
+
+    /**
+     * Relay to PC: re-key now (new pairing token and relay key), then seal the new pairing to each listed device and
+     * send {@link Rekeyed}. Until then no phone socket reaches the PC.
+     */
+    record RekeyDue(java.util.List<Entry> devices) implements RelayMessage {
+        public record Entry(String deviceId, byte[] publicKey) {
+        }
+
+        @Override
+        public String json() {
+            ObjectNode out = start("rekey-due");
+            var array = out.putArray("devices");
+            for (Entry e : devices) array.addObject().put("deviceId", e.deviceId()).put("publicKey", base64(e.publicKey()));
+            return out.toString();
         }
     }
 
@@ -428,9 +524,53 @@ public sealed interface RelayMessage {
             case "remove-device" -> id(node, "deviceId").map(RemoveDevice::new);
             case "delete-account" -> Optional.of(new DeleteAccount());
             case "device-proof" -> proof(node);
-            case "pairing-ack" -> id(node, "pcId").map(PairingAck::new);
+            case "pairing-ack" -> pairingAck(node);
+            case "claim" -> claim(node);
+            case "release" -> Optional.of(new Release());
+            case "device-approved" -> deviceApproved(node);
+            case "rekeyed" -> rekeyed(node);
             default -> Optional.empty();
         };
+    }
+
+    /** Devices one {@link Rekeyed} may name, at most: an account's device cap. */
+    int MAX_REKEYED = com.botmaker.relay.store.Store.MAX_DEVICES_PER_ACCOUNT;
+
+    private static Optional<RelayMessage> pairingAck(JsonNode node) {
+        Optional<String> pcId = id(node, "pcId");
+        Optional<String> stamp = text(node, "stamp").filter(s -> isBytes(s, com.botmaker.relay.store.Store.STAMP_BYTES));
+        if (pcId.isEmpty() || stamp.isEmpty()) return Optional.empty();
+        return Optional.of(new PairingAck(pcId.get(), stamp.get()));
+    }
+
+    private static Optional<RelayMessage> claim(JsonNode node) {
+        Optional<String> idToken = text(node, "idToken");
+        Optional<String> name = text(node, "name").filter(RelayMessage::isDeviceName);
+        if (idToken.isEmpty() || name.isEmpty()) return Optional.empty();
+        return Optional.of(new Claim(idToken.get(), name.get()));
+    }
+
+    private static Optional<RelayMessage> deviceApproved(JsonNode node) {
+        Optional<String> deviceId = id(node, "deviceId");
+        Optional<String> idToken = text(node, "idToken");
+        if (deviceId.isEmpty() || idToken.isEmpty()) return Optional.empty();
+        return Optional.of(new DeviceApproved(deviceId.get(), idToken.get()));
+    }
+
+    /** At most {@link #MAX_REKEYED} entries, each a device id named once and a blob like {@link Approve}'s. */
+    private static Optional<RelayMessage> rekeyed(JsonNode node) {
+        JsonNode list = node.get("sealed");
+        if (list == null || !list.isArray() || list.size() > MAX_REKEYED) return Optional.empty();
+        java.util.List<Rekeyed.Entry> entries = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (JsonNode item : list) {
+            if (!item.isObject()) return Optional.empty();
+            Optional<String> deviceId = id(item, "deviceId");
+            Optional<String> blob = text(item, "blob").filter(s -> isBase64Url(s, MAX_SEALED));
+            if (deviceId.isEmpty() || blob.isEmpty() || !seen.add(deviceId.get())) return Optional.empty();
+            entries.add(new Rekeyed.Entry(deviceId.get(), blob.get()));
+        }
+        return Optional.of(new Rekeyed(java.util.List.copyOf(entries)));
     }
 
     private static Optional<RelayMessage> proof(JsonNode node) {

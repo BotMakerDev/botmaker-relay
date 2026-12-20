@@ -191,7 +191,17 @@ final class Pairings implements AutoCloseable {
         container.setMaxBinaryMessageSize(MAX_MESSAGE);
         container.addMapping(PC, (request, response, callback) -> {
             String pcId = authorized(request, response, callback);
-            return pcId == null ? null : new PcLink(this, pcId);
+            if (pcId == null) return null;
+            // Read before the socket exists, so its gate is shut from the first moment if it must re-key.
+            boolean rekeyDue;
+            try {
+                rekeyDue = store.rekeyDue(pcId);
+            } catch (RuntimeException e) {
+                RelayServer.log("auth-failed", Map.of("error", e.getClass().getSimpleName()));
+                Response.writeError(request, response, callback, HttpStatus.SERVICE_UNAVAILABLE_503);
+                return null;
+            }
+            return new PcLink(this, pcId, rekeyDue);
         });
         container.addMapping(PC + "/*", (request, response, callback) -> {
             String pcId = authorized(request, response, callback);
@@ -256,6 +266,7 @@ final class Pairings implements AutoCloseable {
         RelayServer.log("pc-connected", Map.of("pcId", link.pcId, "replaced", old != null));
         if (old != null) old.sendThenClose(new RelayMessage.Replaced(), StatusCode.NORMAL, "Replaced");
         closeAll(orphans, "The PC reconnected");
+        onPcThread(link, "rekey-check", () -> checkRekey(link));
     }
 
     void controlClosed(PcLink link) {
@@ -304,6 +315,156 @@ final class Pairings implements AutoCloseable {
     /** The PC asked to wake its phones. */
     void wake(PcLink link) {
         waker.wake(link.pcId);
+    }
+
+    // --- account messages and the re-key gate ---
+    //
+    // A PC's account messages, its rekeyed and the relay's rekey-due all run on the PC's store thread (by pcId), in
+    // order. While a PC must re-key, its gate is shut: no phone socket is routed to it (busy) until its rekeyed.
+
+    /** The account side, or null when accounts are off. Set once, before the relay accepts sockets. */
+    private volatile AccountHub accounts;
+
+    void accounts(AccountHub hub) {
+        this.accounts = hub;
+    }
+
+    /** An account message from the PC; {@code rekeyed} is handled here, the rest by {@link AccountHub#fromPc}. */
+    void account(PcLink link, String of, RelayMessage message) {
+        onPcThread(link, of, () -> {
+            if (message instanceof RelayMessage.Rekeyed rekeyed) {
+                rekeyed(link, rekeyed);
+                return;
+            }
+            AccountHub hub = accounts;
+            if (hub != null) {
+                hub.fromPc(link, message);
+            } else if (message instanceof RelayMessage.Claim) {
+                link.answer(new RelayMessage.ClaimRefused("accounts-off"));
+            }
+        });
+    }
+
+    /**
+     * Runs {@code task} on the PC's store thread. Past {@link PcLink#MAX_ACCOUNT_IN_FLIGHT} queued for the PC, a full
+     * queue or a store failure, the control socket closes (1013): the PC reconnects and the relay checks its re-key
+     * state afresh, so nothing is left half done silently.
+     */
+    private void onPcThread(PcLink link, String of, Runnable task) {
+        if (link.accountInFlight.incrementAndGet() > PcLink.MAX_ACCOUNT_IN_FLIGHT) {
+            link.accountInFlight.decrementAndGet();
+            RelayServer.log(of + "-refused", Map.of("pcId", link.pcId, "reason", "too many queued for this PC"));
+            link.close(StatusCode.TRY_AGAIN_LATER, "Too many account messages");
+            return;
+        }
+        boolean queued = storeWork.submit(link.pcId, () -> {
+            try {
+                task.run();
+            } catch (RuntimeException e) {
+                RelayServer.log(of + "-failed", Map.of("pcId", link.pcId, "error", e.getClass().getSimpleName()));
+                link.close(StatusCode.TRY_AGAIN_LATER, "Try again");
+            } finally {
+                link.accountInFlight.decrementAndGet();
+            }
+        });
+        if (!queued) {
+            link.accountInFlight.decrementAndGet();
+            RelayServer.log(of + "-refused", Map.of("pcId", link.pcId, "reason", "store queue full"));
+            link.close(StatusCode.TRY_AGAIN_LATER, "Try again");
+        }
+    }
+
+    /**
+     * The store marked {@code pcId} to re-key (a device removed, the PC released, its account deleted): if the PC is
+     * connected, its gate shuts at once, every phone on it (on the old pairing) is closed, and it is told
+     * {@code rekey-due}. An offline PC hears it when its control socket opens.
+     */
+    void rekeyNow(String pcId) {
+        PcLink link;
+        List<PipeEnd> orphans;
+        synchronized (this) {
+            link = links.get(pcId);
+            if (link == null) return;
+            orphans = shutGate(link);
+        }
+        closeAll(orphans, "The PC re-keys");
+        onPcThread(link, "rekey-due", () -> sendRekeyDue(link));
+    }
+
+    /** Under the lock: shuts the link's gate and takes its phones off; answers them, to close. */
+    private List<PipeEnd> shutGate(PcLink link) {
+        link.rekeyDue = true;
+        link.gateEpoch++;
+        return release(link);
+    }
+
+    /** On the PC's thread, once its control socket opened: tells it to re-key if it must, else opens its gate. */
+    private void checkRekey(PcLink link) {
+        long epoch;
+        synchronized (this) {
+            epoch = link.gateEpoch;
+        }
+        if (!store.rekeyDue(link.pcId)) {
+            openGate(link, epoch);
+            return;
+        }
+        List<PipeEnd> orphans;
+        synchronized (this) {
+            if (links.get(link.pcId) != link) return;
+            orphans = shutGate(link);
+        }
+        closeAll(orphans, "The PC re-keys");
+        sendRekeyDue(link);
+    }
+
+    /** {@code rekey-due} with the devices the new pairing is to be sealed to: those of the owner approved for it. */
+    private void sendRekeyDue(PcLink link) {
+        List<RelayMessage.RekeyDue.Entry> devices = new ArrayList<>();
+        for (Store.DeviceRow row : store.approvedDevices(link.pcId)) {
+            devices.add(new RelayMessage.RekeyDue.Entry(row.deviceId(), row.publicKey()));
+        }
+        link.rekeyAsked.incrementAndGet();
+        link.answer(new RelayMessage.RekeyDue(devices));
+        RelayServer.log("rekey-due", Map.of("pcId", link.pcId, "devices", devices.size()));
+    }
+
+    /**
+     * The PC re-keyed. Accepted only from a PC that must re-key or was asked to; each blob is stored only for a device
+     * of the PC's owner approved for it (others are dropped), the mark is cleared if no new one came meanwhile, and
+     * then the gate opens and connected devices get their pairing. Delivered after the clear, so a device removed
+     * during it never receives the new pairing (its rows went with it).
+     */
+    private void rekeyed(PcLink link, RelayMessage.Rekeyed message) {
+        long epoch;
+        synchronized (this) {
+            epoch = link.gateEpoch;
+        }
+        java.util.OptionalLong generation = store.rekeyGeneration(link.pcId);
+        if (generation.isEmpty() && link.rekeyAsked.get() <= 0) {
+            RelayServer.log("rekeyed-refused", Map.of("pcId", link.pcId, "reason", "not due"));
+            return;
+        }
+        link.rekeyAsked.updateAndGet(n -> Math.max(0, n - 1));
+        java.util.Set<String> approved = new java.util.HashSet<>();
+        for (Store.DeviceRow row : store.approvedDevices(link.pcId)) approved.add(row.deviceId());
+        List<String> stored = new ArrayList<>();
+        for (RelayMessage.Rekeyed.Entry entry : message.sealed()) {
+            if (!approved.contains(entry.deviceId())) continue;
+            store.putSealed(link.pcId, entry.deviceId(), RelayMessage.bytes(entry.blob()));
+            stored.add(entry.deviceId());
+        }
+        if (generation.isPresent()) store.clearRekeyDue(link.pcId, generation.getAsLong());
+        boolean open = !store.rekeyDue(link.pcId);
+        if (open) openGate(link, epoch);
+        RelayServer.log("rekeyed", Map.of("pcId", link.pcId, "sealed", stored.size(),
+                "dropped", message.sealed().size() - stored.size(), "open", open));
+        AccountHub hub = accounts;
+        if (hub != null && !stored.isEmpty()) hub.deliverRekeyed(link.pcId, stored);
+    }
+
+    /** Opens the link's gate, unless it shut again since {@code epoch} or another socket took the PC's place. */
+    private synchronized void openGate(PcLink link, long epoch) {
+        if (link.gateEpoch == epoch && links.get(link.pcId) == link) link.rekeyDue = false;
     }
 
     // --- push registrations ---
@@ -419,7 +580,7 @@ final class Pairings implements AutoCloseable {
         boolean busy = false;
         synchronized (this) {
             link = links.get(phone.pcId);
-            if (link != null && (link.phones.size() >= MAX_PHONES || total.saturated())) {
+            if (link != null && (link.rekeyDue || link.phones.size() >= MAX_PHONES || total.saturated())) {
                 busy = true;
             } else if (link != null) {
                 phone.connId = Ids.pcId();

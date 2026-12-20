@@ -81,13 +81,50 @@ class RelayMessageTest {
     private static final String ID = "abcdefghijklmnopqrstuvwxyz";
     private static final String KEY = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";   // 32 bytes: an X25519 key
     private static final String MAC = "1vaD5x6JwQK0CblAekA2pos2dPsbG0w1qKrDx6YI9qA";
+    /** The first 16 bytes of SHA-256({1, 2}), base64url: the stamp of the blob {1, 2} (computed with Python). */
+    private static final String STAMP = "oShx_uIQ-4YZKR6uoZRYHA";
+
+    @Test
+    void pcAccountMessagesParseAndWriteBackExactly() {
+        for (String json : List.of(
+                "{\"type\":\"claim\",\"v\":1,\"idToken\":\"a.b.c\",\"name\":\"Desk\"}",
+                "{\"type\":\"release\",\"v\":1}",
+                "{\"type\":\"device-approved\",\"v\":1,\"deviceId\":\"" + ID + "\",\"idToken\":\"a.b.c\"}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[{\"deviceId\":\"" + ID + "\",\"blob\":\"" + KEY + "\"}]}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[]}")) {
+            Optional<RelayMessage> parsed = RelayMessage.parse(json);
+            assertTrue(parsed.isPresent(), json);
+            assertEquals(json, parsed.get().json());
+        }
+        String entry = "{\"deviceId\":\"" + ID + "\",\"blob\":\"" + KEY + "\"}";
+        String eleven = String.join(",", java.util.Collections.nCopies(11, entry));
+        for (String json : List.of(
+                "{\"type\":\"claim\",\"v\":1,\"idToken\":\"a.b.c\"}",
+                "{\"type\":\"claim\",\"v\":1,\"idToken\":\"a.b.c\",\"name\":\"\"}",
+                "{\"type\":\"claim\",\"v\":1,\"idToken\":\"a.b.c\",\"name\":\"a\\nb\"}",
+                "{\"type\":\"device-approved\",\"v\":1,\"deviceId\":\"x\",\"idToken\":\"a.b.c\"}",
+                "{\"type\":\"device-approved\",\"v\":1,\"deviceId\":\"" + ID + "\"}",
+                "{\"type\":\"rekeyed\",\"v\":1}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":{}}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[{\"deviceId\":\"x\",\"blob\":\"" + KEY + "\"}]}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[{\"deviceId\":\"" + ID + "\",\"blob\":\"a+b/\"}]}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[" + entry + "," + entry + "]}",
+                "{\"type\":\"rekeyed\",\"v\":1,\"sealed\":[" + eleven + "]}")) {
+            assertTrue(RelayMessage.parse(json).isEmpty(), json);
+        }
+        assertEquals("{\"type\":\"claimed\",\"v\":1}", new RelayMessage.Claimed().json());
+        assertEquals("{\"type\":\"claim-refused\",\"v\":1,\"reason\":\"owned\"}",
+                new RelayMessage.ClaimRefused("owned").json());
+        assertEquals("{\"type\":\"rekey-due\",\"v\":1,\"devices\":[{\"deviceId\":\"d\",\"publicKey\":\"AQI\"}]}",
+                new RelayMessage.RekeyDue(List.of(new RelayMessage.RekeyDue.Entry("d", new byte[]{1, 2}))).json());
+    }
 
     @Test
     void deviceProofMessages() {
         for (String json : List.of(
                 "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"" + ID + "\",\"mac\":\"" + MAC + "\"}",
                 "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"\",\"mac\":\"" + MAC + "\"}",
-                "{\"type\":\"pairing-ack\",\"v\":1,\"pcId\":\"" + ID + "\"}")) {
+                "{\"type\":\"pairing-ack\",\"v\":1,\"pcId\":\"" + ID + "\",\"stamp\":\"" + STAMP + "\"}")) {
             assertEquals(json, RelayMessage.parse(json).orElseThrow().json());
         }
         for (String json : List.of(
@@ -95,6 +132,8 @@ class RelayMessageTest {
                 "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"x\",\"mac\":\"" + MAC + "\"}",
                 "{\"type\":\"device-proof\",\"v\":1,\"deviceId\":\"\",\"mac\":\"AAECAw\"}",
                 "{\"type\":\"pairing-ack\",\"v\":1}",
+                "{\"type\":\"pairing-ack\",\"v\":1,\"pcId\":\"" + ID + "\"}",
+                "{\"type\":\"pairing-ack\",\"v\":1,\"pcId\":\"" + ID + "\",\"stamp\":\"AQI\"}",
                 "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"AAECAwQFBgcICQoLDA0ODw\",\"name\":\"P\"}")) {
             assertTrue(RelayMessage.parse(json).isEmpty(), json);
         }
@@ -152,7 +191,7 @@ class RelayMessageTest {
         assertEquals("{\"type\":\"join-request\",\"v\":1,\"requestId\":\"r\",\"pcId\":\"p\",\"deviceId\":\"d\","
                         + "\"deviceName\":\"Pixel\",\"publicKey\":\"AQI\"}",
                 new RelayMessage.JoinRequest("r", "p", "d", "Pixel", new byte[]{1, 2}).json());
-        assertEquals("{\"type\":\"pairing\",\"v\":1,\"pcId\":\"p\",\"sealed\":\"AQI\"}",
+        assertEquals("{\"type\":\"pairing\",\"v\":1,\"pcId\":\"p\",\"sealed\":\"AQI\",\"stamp\":\"" + STAMP + "\"}",
                 new RelayMessage.Pairing("p", new byte[]{1, 2}).json());
         assertEquals("{\"type\":\"join-refused\",\"v\":1,\"pcId\":\"p\"}", new RelayMessage.JoinRefused("p").json());
         assertEquals("{\"type\":\"devices\",\"v\":1,\"list\":[{\"deviceId\":\"d\",\"name\":\"Pixel\","

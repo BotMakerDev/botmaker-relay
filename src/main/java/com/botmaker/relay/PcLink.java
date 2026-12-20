@@ -11,14 +11,26 @@ import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * {@code GET /relay/pc}: a PC's control socket, one per {@code pcId}. The relay tells it {@code incoming{connId}}
  * for each phone; it answers {@code paired} or {@code refused}, and asks {@code wake} to push its phones or
- * {@code forget-push} to drop their registrations. Nothing else crosses it. A text over {@link Pairings#MAX_TEXT}
- * bytes, or texts faster than {@link MessageRate} allows, close it. Public because Jetty calls its listener methods.
+ * {@code forget-push} to drop their registrations. With accounts, the PC also sends {@code claim}, {@code release},
+ * {@code approve}, {@code refuse}, {@code device-approved} and {@code rekeyed}, and hears {@code claimed},
+ * {@code claim-refused}, {@code join-request} and {@code rekey-due}. Nothing else crosses it. A text over
+ * {@link #MAX_TEXT} bytes, or texts faster than {@link MessageRate} allows, close it. Public because Jetty calls its
+ * listener methods.
  */
 public final class PcLink implements Session.Listener.AutoDemanding {
+
+    /**
+     * A text frame's cap on the control socket: room for a {@code rekeyed} with a sealed pairing for each of an
+     * account's devices, at their cap; every other message is a few dozen bytes.
+     */
+    static final int MAX_TEXT = RelayMessage.MAX_REKEYED * (RelayMessage.MAX_SEALED + 64) + 1024;
+    /** Account messages of this PC queued or running at once, at most; past it the socket closes (1013). */
+    static final int MAX_ACCOUNT_IN_FLIGHT = 8;
 
     final String pcId;
     private final Pairings pairings;
@@ -28,16 +40,29 @@ public final class PcLink implements Session.Listener.AutoDemanding {
     /** This PC's phones, waiting or paired. Guarded by the lock of {@link Pairings}. */
     final Set<PhoneSocket> phones = new HashSet<>();
 
-    PcLink(Pairings pairings, String pcId) {
+    /**
+     * The re-key gate: true while the PC must re-key; no phone socket reaches it then (they are told {@code busy}).
+     * Guarded by the lock of {@link Pairings}.
+     */
+    boolean rekeyDue;
+    /** Bumped each time the gate closes, so a re-key read before it cannot open it again. Guarded likewise. */
+    long gateEpoch;
+    /** {@code rekey-due} messages sent and not yet answered {@code rekeyed}. */
+    final AtomicInteger rekeyAsked = new AtomicInteger();
+    /** Account messages queued or running. */
+    final AtomicInteger accountInFlight = new AtomicInteger();
+
+    PcLink(Pairings pairings, String pcId, boolean rekeyDue) {
         this.pairings = pairings;
         this.pcId = pcId;
+        this.rekeyDue = rekeyDue;
     }
 
     @Override
     public void onWebSocketOpen(Session opened) {
         session = opened;
-        // Relay messages are a few dozen bytes; only binary frames on a pipe may be large.
-        opened.setMaxTextMessageSize(Pairings.MAX_TEXT);
+        // Relay messages are a few dozen bytes, a rekeyed a few KiB; only binary frames on a pipe may be large.
+        opened.setMaxTextMessageSize(MAX_TEXT);
         pairings.controlOpened(this);
     }
 
@@ -54,6 +79,12 @@ public final class PcLink implements Session.Listener.AutoDemanding {
             case RelayMessage.Refused refused -> pairings.refused(this, refused.connId());
             case RelayMessage.Wake wake -> pairings.wake(this);
             case RelayMessage.ForgetPush forget -> pairings.forgetPush(this);
+            case RelayMessage.Claim m -> pairings.account(this, "claim", m);
+            case RelayMessage.Release m -> pairings.account(this, "release", m);
+            case RelayMessage.Approve m -> pairings.account(this, "approve", m);
+            case RelayMessage.Refuse m -> pairings.account(this, "refuse", m);
+            case RelayMessage.DeviceApproved m -> pairings.account(this, "device-approved", m);
+            case RelayMessage.Rekeyed m -> pairings.account(this, "rekeyed", m);
             case null, default -> {
             }
         }
@@ -93,6 +124,12 @@ public final class PcLink implements Session.Listener.AutoDemanding {
         if (!answers.send(message.json(), open::sendText)) {
             open.close(StatusCode.TRY_AGAIN_LATER, "Too many unread answers", Callback.NOOP);
         }
+    }
+
+    /** Closes the control socket; the PC reconnects. */
+    void close(int status, String reason) {
+        Session open = session;
+        if (open != null) open.close(status, reason, Callback.NOOP);
     }
 
     /** Sends {@code message}, then closes. */

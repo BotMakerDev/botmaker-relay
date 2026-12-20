@@ -140,6 +140,7 @@ public final class RelayServer implements AutoCloseable {
         String projectId = config.firebaseProjectId();
         AccountHub hub = projectId == null ? null : new AccountHub(store, made,
                 tokens != null ? tokens : IdTokens.remote(projectId, clock), clock, config.trustedProxy());
+        made.accounts(hub);
         log(hub == null ? "accounts-disabled" : "accounts-enabled",
                 hub == null ? Map.of("reason", "RELAY_FIREBASE_PROJECT_ID is not set") : Map.of());
         WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, container -> {

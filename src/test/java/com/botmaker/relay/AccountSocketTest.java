@@ -408,10 +408,12 @@ class AccountSocketTest {
         assertEquals(b64(sealed), pairing.get("sealed").asText());
         assertTrue(store.isApproved(pc.id, joiner.id));
         assertEquals(1, store.sealedFor("uid-a", joiner.id).size(), "kept until the phone acks it");
-        bystander.peer.text(msg("pairing-ack", "pcId", pc.id));     // another device's ack deletes nothing
+        assertEquals(b64(Store.stamp(sealed)), pairing.get("stamp").asText());
+        String stamp = pairing.get("stamp").asText();
+        bystander.peer.text(msg("pairing-ack", "pcId", pc.id, "stamp", stamp));   // another device's ack deletes nothing
         roundTrip(bystander.peer);
         assertEquals(1, store.sealedFor("uid-a", joiner.id).size());
-        joiner.peer.text(msg("pairing-ack", "pcId", pc.id));
+        joiner.peer.text(msg("pairing-ack", "pcId", pc.id, "stamp", stamp));
         roundTrip(joiner.peer);
         assertTrue(store.sealedFor("uid-a", joiner.id).isEmpty(), "acked, so deleted");
         for (Phone quiet : List.of(bystander, approver)) {
@@ -478,7 +480,7 @@ class AccountSocketTest {
         assertError(posing.nextText(), "refuse");
         posing.text(msg("remove-device", "deviceId", joiner.id));
         assertError(posing.nextText(), "remove-device");
-        posing.text(msg("pairing-ack", "pcId", pc.id));
+        posing.text(msg("pairing-ack", "pcId", pc.id, "stamp", b64(bytes(16))));
         assertError(posing.nextText(), "pairing-ack");
         assertFalse(store.isApproved(pc.id, joiner.id));
         assertEquals(2, store.devicesOf("uid-a").size(), "nothing removed");
@@ -518,7 +520,7 @@ class AccountSocketTest {
 
         Peer again = hello("uid-a", deviceId, keys);
         assertEquals(b64(sealed), node(again.nextText()).get("sealed").asText(), "not acked: sent again");
-        again.text(msg("pairing-ack", "pcId", pc.id));
+        again.text(msg("pairing-ack", "pcId", pc.id, "stamp", pairing.get("stamp").asText()));
         roundTrip(again);
 
         Peer third = hello("uid-a", deviceId, keys);
@@ -536,6 +538,7 @@ class AccountSocketTest {
         Phone joiner = device("uid-a", "joiner");
         String requestId = join(joiner, pc, approver);
         Peer newer = hello("uid-a", joiner.id, new Keys(joiner.priv, joiner.pub));
+        roundTrip(newer);                   // its proof has run: it is the newest proved socket of the device
 
         approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertEquals("pairing", type(newer.nextText()));

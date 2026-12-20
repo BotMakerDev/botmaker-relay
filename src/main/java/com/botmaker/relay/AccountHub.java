@@ -38,15 +38,16 @@ import java.util.concurrent.TimeUnit;
  * {@code busy}. A timer {@link #sweep sweeps} every {@link #SWEEP_EVERY}: a socket not signed in within
  * {@link #AUTH_WAIT}, or whose last token expired {@link #GRACE} ago, is closed.
  *
- * <p>The join requests the relay fanned out are kept here too ({@link #pending}), so a phone's {@code approve} or
- * {@code refuse} finds the request's PC; a relay restart forgets them, and such an answer is refused as expired.
+ * <p>A phone's {@code approve} or {@code refuse} finds its request in the store ({@link Store#joinOf}, scoped by the
+ * uid), so answers survive a relay restart. The PC control socket's account messages ({@link #fromPc}) land here too,
+ * on the PC's store thread; a removal, release or account deletion tells each connected PC it marked to re-key
+ * ({@link Pairings#rekeyNow}).
  */
 final class AccountHub implements AutoCloseable {
 
     static final String PATH = "/relay/account";
     static final Duration AUTH_WAIT = Duration.ofSeconds(10);
     static final Duration GRACE = Duration.ofMinutes(5);
-    static final Duration JOIN_TTL = Duration.ofMinutes(10);
     static final Duration SWEEP_EVERY = Duration.ofSeconds(5);
     static final int STRIPES = 4;
     static final int QUEUE = 64;
@@ -59,10 +60,6 @@ final class AccountHub implements AutoCloseable {
     static final Duration CHALLENGE_TTL = Duration.ofSeconds(30);
     /** How recent the sign-in must be for {@code delete-account}. */
     static final Duration FRESH_SIGN_IN = Duration.ofMinutes(5);
-
-    /** A join request this relay told the account about: whose it is, for which PC, from which device. */
-    private record Pending(String uid, String pcId, String deviceId, Instant created) {
-    }
 
     /**
      * A device challenge waiting for its proof: for {@code hello-device}, the device id and its stored key; for
@@ -85,7 +82,6 @@ final class AccountHub implements AutoCloseable {
     // Guarded by this.
     private final Set<AccountSocket> sockets = new HashSet<>();
     private final Map<String, List<AccountSocket>> byUid = new HashMap<>();
-    private final Map<String, Pending> pending = new HashMap<>();
 
     AccountHub(Store store, Pairings pairings, IdTokens tokens, Clock clock, String trustedProxy) {
         this.store = store;
@@ -137,8 +133,7 @@ final class AccountHub implements AutoCloseable {
 
     /**
      * Closes the sockets not signed in within {@link #AUTH_WAIT} and those whose last token expired {@link #GRACE}
-     * ago, and forgets the join requests older than {@link #JOIN_TTL}. Runs on the timer; tests call it after moving
-     * the clock.
+     * ago. Runs on the timer; tests call it after moving the clock.
      */
     void sweep() {
         Instant now = clock.instant();
@@ -152,8 +147,6 @@ final class AccountHub implements AutoCloseable {
                     expired.add(socket);
                 }
             }
-            Instant cutoff = now.minus(JOIN_TTL);
-            pending.values().removeIf(p -> p.created().isBefore(cutoff));
         }
         for (AccountSocket socket : late) socket.close(StatusCode.POLICY_VIOLATION, "Not signed in in time");
         for (AccountSocket socket : expired) socket.close(StatusCode.POLICY_VIOLATION, "Token expired");
@@ -210,7 +203,8 @@ final class AccountHub implements AutoCloseable {
             case RelayMessage.RemoveDevice m -> run(socket, "remove-device", () -> removeDevice(socket, m.deviceId()));
             case RelayMessage.DeleteAccount m -> run(socket, "delete-account", () -> deleteAccount(socket));
             case RelayMessage.Proof m -> run(socket, "device-proof", () -> proof(socket, m));
-            case RelayMessage.PairingAck m -> run(socket, "pairing-ack", () -> pairingAck(socket, m.pcId()));
+            case RelayMessage.PairingAck m -> run(socket, "pairing-ack",
+                    () -> pairingAck(socket, m.pcId(), m.stamp()));
             case null, default -> socket.send(new RelayMessage.AccountError("message", "invalid"));
         }
     }
@@ -323,13 +317,13 @@ final class AccountHub implements AutoCloseable {
         }
     }
 
-    /** The proved device stored the PC's pairing: the relay's copy goes. */
-    private void pairingAck(AccountSocket socket, String pcId) {
+    /** The proved device stored the PC's pairing named by {@code stamp}: the relay's copy goes, if it is still that one. */
+    private void pairingAck(AccountSocket socket, String pcId, String stamp) {
         if (socket.deviceId == null) {
             socket.send(new RelayMessage.AccountError("pairing-ack", "no-device"));
             return;
         }
-        store.ackSealed(socket.uid, socket.deviceId, pcId);
+        store.ackSealed(socket.uid, socket.deviceId, pcId, RelayMessage.bytes(stamp));
     }
 
     private void pcs(AccountSocket socket) {
@@ -359,9 +353,6 @@ final class AccountHub implements AutoCloseable {
             return;
         }
         Store.JoinRow row = added.get();
-        synchronized (this) {
-            pending.putIfAbsent(row.requestId(), new Pending(uid, row.pcId(), row.deviceId(), clock.instant()));
-        }
         socket.send(new RelayMessage.JoinPending(row.requestId(), row.pcId()));
         RelayMessage.JoinRequest request = new RelayMessage.JoinRequest(row.requestId(), row.pcId(), row.deviceId(),
                 row.deviceName(), row.publicKey());
@@ -387,14 +378,12 @@ final class AccountHub implements AutoCloseable {
             socket.send(new RelayMessage.AccountError(of, "no-device"));
             return;
         }
-        Pending request;
-        synchronized (this) {
-            request = pending.get(requestId);
-        }
-        if (request == null || !request.uid().equals(uid)) {
+        Optional<Store.JoinRow> found = store.joinOf(uid, requestId);
+        if (found.isEmpty()) {
             socket.send(new RelayMessage.AccountError(of, "unknown-request"));
             return;
         }
+        Store.JoinRow request = found.get();
         if (request.deviceId().equals(deviceId)) {
             socket.send(new RelayMessage.AccountError(of, "self"));
             return;
@@ -403,24 +392,126 @@ final class AccountHub implements AutoCloseable {
             socket.send(new RelayMessage.AccountError(of, "not-approved"));
             return;
         }
-        boolean answered = store.answerJoin(request.pcId(), requestId, sealed != null);
-        synchronized (this) {
-            pending.remove(requestId, request);
-        }
-        if (!answered) {
+        Optional<String> answered = store.answerJoin(request.pcId(), requestId, sealed != null);
+        if (answered.isEmpty()) {
             socket.send(new RelayMessage.AccountError(of, "expired"));
             return;
         }
+        joinAnswered(uid, request.pcId(), answered.get(), sealed);
+    }
+
+    /**
+     * A join request of {@code uid}'s device {@code requester} was answered (by a phone or the PC): {@code sealed}
+     * non-null approved it (stored, and sent to the requester now if connected), null refused it (the requester hears
+     * it if connected).
+     */
+    private void joinAnswered(String uid, String pcId, String requester, byte[] sealed) {
         if (sealed != null) {
-            store.putSealed(request.pcId(), request.deviceId(), sealed);
-            deliverSealed(uid, request.deviceId());
-            RelayServer.log("join-approved", Map.of("pcId", request.pcId()));
+            store.putSealed(pcId, requester, sealed);
+            deliverSealed(uid, requester);
+            RelayServer.log("join-approved", Map.of("pcId", pcId));
         } else {
             for (AccountSocket other : socketsOf(uid)) {
-                if (request.deviceId().equals(other.deviceId)) other.send(new RelayMessage.JoinRefused(request.pcId()));
+                if (requester.equals(other.deviceId)) other.send(new RelayMessage.JoinRefused(pcId));
             }
-            RelayServer.log("join-refused", Map.of("pcId", request.pcId()));
+            RelayServer.log("join-refused", Map.of("pcId", pcId));
         }
+    }
+
+    // ---- the PC control socket's account messages. They run on the PC's store thread (Pairings), in the order the
+    // PC sent them; each acts on the PC's own pcId only, and an account comes only from a verified ID token.
+
+    /** A {@code claim}, {@code release}, {@code approve}, {@code refuse} or {@code device-approved} from the PC. */
+    void fromPc(PcLink link, RelayMessage message) {
+        switch (message) {
+            case RelayMessage.Claim m -> pcClaim(link, m);
+            case RelayMessage.Release m -> pcRelease(link);
+            case RelayMessage.Approve m -> pcAnswer(link, m.requestId(), RelayMessage.bytes(m.sealed()));
+            case RelayMessage.Refuse m -> pcAnswer(link, m.requestId(), null);
+            case RelayMessage.DeviceApproved m -> pcDeviceApproved(link, m);
+            default -> {
+            }
+        }
+    }
+
+    /** The signed-in account of the token becomes the PC's owner, unless another account owns it. */
+    private void pcClaim(PcLink link, RelayMessage.Claim m) {
+        Optional<IdTokens.Verified> verified = tokens.verify(m.idToken());
+        if (verified.isEmpty()) {
+            RelayServer.log("pc-claim-refused", Map.of("pcId", link.pcId, "reason", "bad-token"));
+            link.answer(new RelayMessage.ClaimRefused("bad-token"));
+            return;
+        }
+        if (!store.claimPc(link.pcId, verified.get().uid(), m.name())) {
+            RelayServer.log("pc-claim-refused", Map.of("pcId", link.pcId, "reason", "owned"));
+            link.answer(new RelayMessage.ClaimRefused("owned"));
+            return;
+        }
+        RelayServer.log("pc-claimed", Map.of("pcId", link.pcId));
+        link.answer(new RelayMessage.Claimed());
+    }
+
+    /**
+     * The PC leaves its owner's account: no owner, approvals, requests or sealed pairings remain, and it must re-key
+     * (the account's phones still hold its pairing).
+     */
+    private void pcRelease(PcLink link) {
+        Optional<String> owner = store.ownerOf(link.pcId);
+        if (owner.isEmpty()) return;
+        store.releasePc(link.pcId, owner.get());
+        RelayServer.log("pc-released", Map.of("pcId", link.pcId));
+        pairings.rekeyNow(link.pcId);
+    }
+
+    /**
+     * The PC answers a join request of its own (scoped by its pcId in the store). Ignored while it must re-key: the
+     * pairing it sealed is the one it is about to drop; the request stays, to be answered after {@code rekeyed}.
+     */
+    private void pcAnswer(PcLink link, String requestId, byte[] sealed) {
+        if (store.rekeyDue(link.pcId)) {
+            RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId, "reason", "rekey-due"));
+            return;
+        }
+        Optional<String> owner = store.ownerOf(link.pcId);
+        Optional<String> requester = owner.isEmpty() ? Optional.empty()
+                : store.answerJoin(link.pcId, requestId, sealed != null);
+        if (requester.isEmpty()) {
+            RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId, "reason", "unknown-request"));
+            return;
+        }
+        joinAnswered(owner.get(), link.pcId, requester.get(), sealed);
+    }
+
+    /**
+     * A QR-paired phone of the PC's owner proved (over its pipe) that it holds the pairing: recorded only when the
+     * token's account owns both the PC and the device, and the PC is not due to re-key.
+     */
+    private void pcDeviceApproved(PcLink link, RelayMessage.DeviceApproved m) {
+        String refused = null;
+        Optional<IdTokens.Verified> verified = tokens.verify(m.idToken());
+        if (verified.isEmpty()) {
+            refused = "bad-token";
+        } else if (store.rekeyDue(link.pcId)) {
+            refused = "rekey-due";
+        } else {
+            String uid = verified.get().uid();
+            if (!store.ownerOf(link.pcId).map(uid::equals).orElse(false) || !owns(uid, m.deviceId())) {
+                refused = "not-owner";
+            }
+        }
+        if (refused != null) {
+            RelayServer.log("pc-device-approval-refused", Map.of("pcId", link.pcId, "reason", refused));
+            return;
+        }
+        store.approve(link.pcId, m.deviceId());
+        RelayServer.log("pc-device-approved", Map.of("pcId", link.pcId));
+    }
+
+    /** The PC re-keyed: each listed device of its owner gets its new sealed pairing, now if connected. */
+    void deliverRekeyed(String pcId, List<String> deviceIds) {
+        Optional<String> owner = store.ownerOf(pcId);
+        if (owner.isEmpty()) return;
+        for (String deviceId : deviceIds) deliverSealed(owner.get(), deviceId);
     }
 
     /**
@@ -464,12 +555,10 @@ final class AccountHub implements AutoCloseable {
             return;
         }
         List<String> rekey = store.removeDevice(uid, target);
-        synchronized (this) {
-            pending.values().removeIf(p -> p.uid().equals(uid) && p.deviceId().equals(target));
-        }
         for (AccountSocket other : socketsOf(uid)) {
             if (target.equals(other.deviceId)) other.close(StatusCode.NORMAL, "Device removed");
         }
+        for (String pcId : rekey) pairings.rekeyNow(pcId);
         if (!target.equals(socket.deviceId)) socket.send(deviceList(uid));
         RelayServer.log("device-removed", Map.of("rekeyPcs", rekey.size()));
     }
@@ -486,10 +575,8 @@ final class AccountHub implements AutoCloseable {
             return;
         }
         List<String> released = store.deleteAccount(uid);
-        synchronized (this) {
-            pending.values().removeIf(p -> p.uid().equals(uid));
-        }
         for (AccountSocket other : socketsOf(uid)) other.close(StatusCode.NORMAL, "Account deleted");
+        for (String pcId : released) pairings.rekeyNow(pcId);
         socket.close(StatusCode.NORMAL, "Account deleted");
         RelayServer.log("account-deleted", Map.of("releasedPcs", released.size()));
     }
