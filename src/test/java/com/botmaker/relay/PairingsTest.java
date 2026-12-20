@@ -661,6 +661,77 @@ class PairingsTest {
         assertEquals(java.util.Set.of("hold", "back"), java.util.Set.copyOf(store.pushTargets(pcId)));
     }
 
+    /** A store whose pushTargets waits while {@code gate} holds a latch. */
+    private Store gated(java.util.concurrent.atomic.AtomicReference<CountDownLatch> gate) {
+        MemoryStore memory = new MemoryStore(clock);
+        return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    CountDownLatch held = gate.get();
+                    if (held != null && method.getName().equals("pushTargets")) held.await(10, TimeUnit.SECONDS);
+                    return method.invoke(memory, args);
+                });
+    }
+
+    @Test
+    void aPhoneRevokesTokensNeverAllEvenPastThePendingCap() throws Exception {
+        var gate = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
+        startRelay(gated(gate), TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        store.addPushTarget(pcId, "other-phone");
+        Pair paired = pairedPhone();
+        paired.phone.text(registerPush("mine"));
+        awaitTrue(() -> store.pushTargets(pcId).contains("mine"), "registered, and the PC's tokens known");
+        server.pairings().flushStore();
+
+        CountDownLatch stuck = new CountDownLatch(1);
+        gate.set(stuck);
+        paired.phone.text(new RelayMessage.UnregisterPush("garbage-0").json());   // its drain waits on the store
+        Thread.sleep(100);
+        for (int i = 1; i <= Pairings.MAX_PUSH_TARGETS + 4; i++) {
+            paired.phone.text(new RelayMessage.UnregisterPush("garbage-" + i).json());
+        }
+        paired.phone.text(new RelayMessage.UnregisterPush("mine").json());       // past the cap: still kept
+        paired.phone.binary(bytes(8));
+        paired.data.nextBinary();
+        gate.set(null);
+        stuck.countDown();
+        server.pairings().flushStore();
+        server.pairings().flushStore();
+        assertEquals(List.of("other-phone"), store.pushTargets(pcId), "only the phone's own token went");
+    }
+
+    @Test
+    void onePcFloodingItsPushChangesLeavesAnotherPcAlone() throws Exception {
+        var gate = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
+        startRelay(gated(gate), TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        String otherPc = Ids.pcId();
+        String otherSecret = Ids.secret();
+        store.addPc(otherPc, Ids.hash(otherSecret));
+        Pair flooding = pairedPhone();
+        Pair quiet = pairedPhone(otherPc, otherSecret);
+
+        CountDownLatch stuck = new CountDownLatch(1);
+        gate.set(stuck);
+        for (int i = 0; i < 9; i++) {
+            flooding.phone.text(registerPush("flood-" + i));
+            flooding.phone.text(new RelayMessage.UnregisterPush("flood-x-" + i).json());
+        }
+        flooding.phone.binary(bytes(8));
+        flooding.data.nextBinary();
+        flooding.control.text(FORGET_PUSH);
+        quiet.phone.text(registerPush("quiet-token"));
+        quiet.phone.binary(bytes(8));
+        quiet.data.nextBinary();
+        Thread.sleep(100);
+        assertTrue(server.pairings().owedRevocations() <= 2, "one record per PC");
+        gate.set(null);
+        stuck.countDown();
+        awaitTrue(() -> store.pushTargets(otherPc).equals(List.of("quiet-token")), "the other PC's register ran");
+        server.pairings().flushStore();
+        assertEquals(List.of(), store.pushTargets(pcId), "the forget-push came last for the flooding PC");
+    }
+
     @Test
     void aFullStoreQueueStillRevokes() throws Exception {
         MemoryStore memory = new MemoryStore(clock);
@@ -834,6 +905,10 @@ class PairingsTest {
 
     /** A phone that has received {@code paired}, with the PC's data socket open. */
     private Pair pairedPhone() throws Exception {
+        return pairedPhone(pcId, secret);
+    }
+
+    private Pair pairedPhone(String pcId, String secret) throws Exception {
         Peer control = control(pcId, secret);
         Peer phone = phone(pcId, null);
         String connId = incoming(control);

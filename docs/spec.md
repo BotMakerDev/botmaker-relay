@@ -209,10 +209,12 @@ Limits every relay socket enforces (also new in the fix wave):
   bridge gives up sooner on its own: no token frame, or no answer of the local server, within 15 s, and it sends
   `refused`.
 - The relay runs the database calls sockets cause on one thread with a hard-bounded queue, at most 4 connections
-  at once. Calls that may be lost (`seen`, `register-push`) are capped at 16 queued per PC and 256 in all, a
-  duplicate dropped. Revocations (`forget-push`, `unregister-push`) are never dropped and cannot pile up: they wait
-  merged, one entry per PC (one forget, or at most 10 tokens to unregister; more widen to a forget), and a failed one
-  is tried again every 30 s. A register and a revocation of the same PC keep the order they came in. A PC's
+  at once. `seen` calls are capped at 16 queued per PC and 256 in all, a duplicate dropped. Push changes
+  (`forget-push`, `register-push`, `unregister-push`) wait merged in one record per PC: a forget of all its tokens,
+  then per token the last change asked, in order; at most 10 registers (more are dropped: the phone registers again
+  on its next connection). A phone's unregister only ever removes that token, never all: only the PC's
+  `forget-push` does. Past 10 pending unregisters, the one that goes is a token known not to be stored for that PC;
+  while its stored tokens are not known yet, up to 40 wait. A failed record is retried every 30 s. A PC's
   `forget-push` interval (10 s) is per PC, kept across reconnects. A phone socket's repeated `register-push` of one
   token is coalesced.
 
