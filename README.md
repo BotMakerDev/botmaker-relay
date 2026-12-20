@@ -1,0 +1,30 @@
+# BotMaker Pilot relay
+
+The relay connects outbound Studio and BotPilot sockets and serves the browser client at
+`/p/<pcId>`. See [the transport design](docs/spec.md) for QR pairing and push delivery.
+
+## Optional accounts
+
+Set `RELAY_FIREBASE_PROJECT_ID=botmaker-pilot` to enable the account socket at
+`/relay/account`. The relay checks Firebase ID tokens against that project and fetches
+Google's public signing keys. The project ID is public. `RELAY_FCM_KEY_FILE` is separate
+and supplies push credentials only.
+
+With the project ID unset, QR pairing still works and the relay logs `accounts-disabled`.
+With it set, look for `accounts-enabled` at startup. The health endpoint alone does not
+confirm that sign-in works. Sign in on Studio and a phone, then check that the phone
+lists the PC. See [BotPilot privacy](https://botmakerhub.com/privacy/) for retention and deletion.
+
+## Building a release
+
+Run `mvn -B verify` with Java 25 and Docker for the PostgreSQL tests.
+The [image workflow](.github/workflows/image.yml) checks out BotMakerDev/botmaker-pilot
+at the full commit in `pilot.ref`. Publish that commit before building the image.
+For browser sign-in, set the relay repository's GitHub Actions variables `VITE_FIREBASE_API_KEY`
+and `VITE_FIREBASE_APP_ID` to the Firebase web app configuration before building. Both values
+are public in the bundle. Keep service account credentials out of these variables.
+Without the API key the browser offers QR pairing only. The Android app
+uses its native Firebase configuration.
+
+Check the image and account configuration before tagging a release. The deployment
+tracks `:stable` automatically.
