@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@code GET /relay/pc}: a PC's control socket, one per {@code pcId}. The relay tells it {@code incoming{connId}}
  * for each phone; it answers {@code paired} or {@code refused}, and asks {@code wake} to push its phones or
  * {@code forget-push} to drop their registrations. With accounts, the PC also sends {@code claim}, {@code release},
- * {@code approve}, {@code refuse}, {@code device-approved} and {@code rekeyed}, and hears {@code claimed},
- * {@code claim-refused}, {@code join-request} and {@code rekey-due}. Nothing else crosses it. A text over
+ * {@code join-open}, {@code approve}, {@code refuse}, {@code device-approved} and {@code rekeyed}, and hears
+ * {@code claimed}, {@code claim-refused}, {@code join-request}, {@code join-reveal}, {@code error} and
+ * {@code rekey-due}. Nothing else crosses it. A text over
  * {@link #MAX_TEXT} bytes, or texts faster than {@link MessageRate} allows, close it. Public because Jetty calls its
  * listener methods.
  */
@@ -51,6 +52,8 @@ public final class PcLink implements Session.Listener.AutoDemanding {
     final AtomicInteger rekeyAsked = new AtomicInteger();
     /** Account messages queued or running. */
     final AtomicInteger accountInFlight = new AtomicInteger();
+    /** Set once the socket closed; read under the lock of {@link AccountHub}, so no join it opens outlives it. */
+    volatile boolean closed;
 
     PcLink(Pairings pairings, String pcId, boolean rekeyDue) {
         this.pairings = pairings;
@@ -81,6 +84,7 @@ public final class PcLink implements Session.Listener.AutoDemanding {
             case RelayMessage.ForgetPush forget -> pairings.forgetPush(this);
             case RelayMessage.Claim m -> pairings.account(this, "claim", m);
             case RelayMessage.Release m -> pairings.account(this, "release", m);
+            case RelayMessage.JoinOpen m -> pairings.account(this, "join-open", m);
             case RelayMessage.Approve m -> pairings.account(this, "approve", m);
             case RelayMessage.Refuse m -> pairings.account(this, "refuse", m);
             case RelayMessage.DeviceApproved m -> pairings.account(this, "device-approved", m);

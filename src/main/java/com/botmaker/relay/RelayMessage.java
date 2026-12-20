@@ -196,11 +196,58 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Phone to relay: ask to join one of the account's PCs. */
-    record Join(String pcId) implements RelayMessage {
+    /**
+     * Phone to relay: ask to join one of the account's PCs. {@code commit} (32 bytes, base64url) is
+     * SHA-256("botmaker-commit-v1" || devicePub || salt): the phone fixes its secret salt before it sees the
+     * approver's nonce, so a relay that swaps the key cannot try keys until the check code matches.
+     */
+    record Join(String pcId, String commit) implements RelayMessage {
         @Override
         public String json() {
-            return write("join", "pcId", pcId);
+            ObjectNode out = start("join");
+            out.put("pcId", pcId);
+            out.put("commit", commit);
+            return out.toString();
+        }
+    }
+
+    /**
+     * Approver (an approved phone, or the PC on its control socket) to relay: it opens a join request with its random
+     * 32-byte {@code nonce}. The first to open it alone may answer it; the relay forwards the nonce to the joiner and
+     * never stores it.
+     */
+    record JoinOpen(String requestId, String nonce) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("join-open");
+            out.put("requestId", requestId);
+            out.put("nonce", nonce);
+            return out.toString();
+        }
+    }
+
+    /** Relay to the joiner: the opener's nonce (32 bytes, base64url) for its request. */
+    record JoinNonce(String requestId, String nonce) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("join-nonce");
+            out.put("requestId", requestId);
+            out.put("nonce", nonce);
+            return out.toString();
+        }
+    }
+
+    /**
+     * Joiner to relay, after its {@link JoinNonce}, and relay to the opener only: the salt (32 bytes, base64url) the
+     * commit was made with. The relay forwards it and never stores it.
+     */
+    record JoinReveal(String requestId, String salt) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("join-reveal");
+            out.put("requestId", requestId);
+            out.put("salt", salt);
+            return out.toString();
         }
     }
 
@@ -283,9 +330,12 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Relay to the PC and the account's approved devices for it: a device asks to join. */
-    record JoinRequest(String requestId, String pcId, String deviceId, String deviceName, byte[] publicKey)
-            implements RelayMessage {
+    /**
+     * Relay to the PC and the account's approved devices for it: a device asks to join, with the {@code commit} its
+     * {@link Join} carried.
+     */
+    record JoinRequest(String requestId, String pcId, String deviceId, String deviceName, byte[] publicKey,
+                       byte[] commit) implements RelayMessage {
         @Override
         public String json() {
             ObjectNode out = start("join-request");
@@ -294,6 +344,7 @@ public sealed interface RelayMessage {
             out.put("deviceId", deviceId);
             out.put("deviceName", deviceName);
             out.put("publicKey", base64(publicKey));
+            out.put("commit", base64(commit));
             return out.toString();
         }
     }
@@ -517,7 +568,9 @@ public sealed interface RelayMessage {
             case "register-device" -> registerDevice(node);
             case "hello-device" -> id(node, "deviceId").map(HelloDevice::new);
             case "pcs" -> Optional.of(new Pcs());
-            case "join" -> id(node, "pcId").map(Join::new);
+            case "join" -> idAndBytes(node, "pcId", "commit").map(f -> new Join(f[0], f[1]));
+            case "join-open" -> idAndBytes(node, "requestId", "nonce").map(f -> new JoinOpen(f[0], f[1]));
+            case "join-reveal" -> idAndBytes(node, "requestId", "salt").map(f -> new JoinReveal(f[0], f[1]));
             case "approve" -> approve(node);
             case "refuse" -> id(node, "requestId").map(Refuse::new);
             case "devices" -> Optional.of(new Devices());
@@ -580,6 +633,17 @@ public sealed interface RelayMessage {
         if (!id.isEmpty() && id(node, "deviceId").isEmpty()) return Optional.empty();
         Optional<String> mac = text(node, "mac").filter(m -> isBytes(m, 32));
         return mac.map(m -> new Proof(id, m));
+    }
+
+    /** Bytes of a join's commit, nonce and salt. */
+    int JOIN_SECRET_BYTES = 32;
+
+    /** An id field and a {@value #JOIN_SECRET_BYTES}-byte base64url field, both required: {id, bytes}. */
+    private static Optional<String[]> idAndBytes(JsonNode node, String idField, String bytesField) {
+        Optional<String> id = id(node, idField);
+        Optional<String> value = text(node, bytesField).filter(s -> isBytes(s, JOIN_SECRET_BYTES));
+        if (id.isEmpty() || value.isEmpty()) return Optional.empty();
+        return Optional.of(new String[]{id.get(), value.get()});
     }
 
     /** Base64url without padding of exactly {@code n} bytes. */

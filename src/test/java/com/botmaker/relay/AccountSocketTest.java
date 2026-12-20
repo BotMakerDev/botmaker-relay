@@ -341,7 +341,7 @@ class AccountSocketTest {
 
         a.peer.text(msg("pcs"));
         assertEquals(0, node(a.peer.nextText()).get("list").size(), "B's PC is not listed");
-        a.peer.text(msg("join", "pcId", pcB.id));
+        a.peer.text(msg("join", "pcId", pcB.id, "commit", b64(bytes(32))));
         assertError(a.peer.nextText(), "join");
 
         // B's own join is the first thing B's PC hears: A's never reached it.
@@ -352,7 +352,7 @@ class AccountSocketTest {
         assertEquals("B desk", list.get("list").get(0).get("name").asText());
         assertTrue(list.get("list").get(0).get("online").asBoolean());
         assertFalse(list.get("list").get(0).get("approved").asBoolean());
-        b.peer.text(msg("join", "pcId", pcB.id));
+        b.peer.text(msg("join", "pcId", pcB.id, "commit", b64(bytes(32))));
         assertEquals("join-pending", type(b.peer.nextText()));
         JsonNode request = node(pcB.control.nextText());
         assertEquals("join-request", request.get("type").asText());
@@ -370,7 +370,7 @@ class AccountSocketTest {
         byte[] joinerKey = store.devicesOf("uid-a").stream().filter(d -> d.deviceId().equals(joiner.id))
                 .findFirst().orElseThrow().publicKey();
 
-        joiner.peer.text(msg("join", "pcId", pc.id));
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", b64(bytes(32))));
         JsonNode pending = node(joiner.peer.nextText());
         assertEquals("join-pending", pending.get("type").asText());
         assertEquals(pc.id, pending.get("pcId").asText());
@@ -400,6 +400,7 @@ class AccountSocketTest {
         Phone joiner = device("uid-a", "joiner");
 
         String requestId = join(joiner, pc, approver);
+        openAndReveal(approver.peer, requestId, joiner.peer);
         byte[] sealed = bytes(120);
         approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(sealed)));
         JsonNode pairing = node(joiner.peer.nextText());
@@ -428,6 +429,7 @@ class AccountSocketTest {
         // Refused: the requester hears it live.
         Phone second = device("uid-a", "second");
         String refusedId = join(second, pc, approver, joiner);
+        open(approver.peer, refusedId, second.peer);         // refusing needs no reveal
         approver.peer.text(msg("refuse", "requestId", refusedId));
         JsonNode refused = node(second.peer.nextText());
         assertEquals("join-refused", refused.get("type").asText());
@@ -446,6 +448,8 @@ class AccountSocketTest {
         Pc pcA = pc("uid-a", "A desk");
         Phone a = device("uid-a", "A phone");
         store.approve(pcA.id, a.id);
+        a.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(a.peer.nextText(), "join-open", "unknown-request");
         a.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertError(a.peer.nextText(), "approve");
         a.peer.text(msg("refuse", "requestId", requestId));
@@ -457,7 +461,11 @@ class AccountSocketTest {
         bUnapproved.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertError(bUnapproved.peer.nextText(), "approve");
 
+        bUnapproved.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(bUnapproved.peer.nextText(), "join-open", "not-approved");
+
         // The request is still there for B's approved device.
+        openAndReveal(bApprover.peer, requestId, bJoiner.peer);
         bApprover.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertEquals("pairing", type(bJoiner.peer.nextText()));
     }
@@ -474,6 +482,8 @@ class AccountSocketTest {
         Peer posing = signedIn("uid-a");
         posing.text(msg("hello-device", "deviceId", approved.id));
         assertEquals("device-challenge", type(posing.nextText()));
+        posing.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(posing.nextText(), "join-open", "no-device");
         posing.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertError(posing.nextText(), "approve");
         posing.text(msg("refuse", "requestId", requestId));
@@ -485,6 +495,7 @@ class AccountSocketTest {
         assertFalse(store.isApproved(pc.id, joiner.id));
         assertEquals(2, store.devicesOf("uid-a").size(), "nothing removed");
 
+        openAndReveal(approved.peer, requestId, joiner.peer);
         approved.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertEquals("pairing", type(joiner.peer.nextText()), "the request was left for the real device");
     }
@@ -496,6 +507,7 @@ class AccountSocketTest {
         store.approve(pc.id, approver.id);
         Phone joiner = device("uid-a", "joiner");
         String requestId = join(joiner, pc, approver);
+        openAndReveal(approver.peer, requestId, joiner.peer);
         String gone = store.addDevice("uid-a", keys().pub, "gone").orElseThrow();
         store.approve(pc.id, gone);
         store.removeDevice("uid-a", gone);           // the PC must re-key: the approver's pairing is about to die
@@ -563,10 +575,214 @@ class AccountSocketTest {
         Peer newer = hello("uid-a", joiner.id, new Keys(joiner.priv, joiner.pub));
         roundTrip(newer);                   // its proof has run: it is the newest proved socket of the device
 
+        openAndReveal(approver.peer, requestId, newer);     // the nonce, too, goes to the newest socket
         approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertEquals("pairing", type(newer.nextText()));
         joiner.peer.text(msg("pcs"));
         assertEquals("pcs", type(joiner.peer.nextText()), "the older socket got nothing");
+    }
+
+    // ---- commit then reveal
+
+    @Test
+    void joinNeedsCommit() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone joiner = device("uid-a", "joiner");
+        joiner.peer.text(msg("join", "pcId", pc.id));
+        assertReason(joiner.peer.nextText(), "message", "invalid");
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", b64(bytes(16))));
+        assertReason(joiner.peer.nextText(), "message", "invalid");
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", b64(bytes(33))));
+        assertReason(joiner.peer.nextText(), "message", "invalid");
+        // None of those stored a request: the PC's first message is the good join's.
+        join(joiner, pc);
+    }
+
+    @Test
+    void joinRequestCarriesCommit() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approved = device("uid-a", "approved");
+        store.approve(pc.id, approved.id);
+        Phone joiner = device("uid-a", "joiner");
+        byte[] commit = bytes(32);
+
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", b64(commit)));
+        String requestId = node(joiner.peer.nextText()).get("requestId").asText();
+        for (Peer to : List.of(pc.control, approved.peer)) {
+            JsonNode request = node(to.nextText());
+            assertEquals("join-request", request.get("type").asText());
+            assertEquals(b64(joiner.pub), request.get("publicKey").asText());
+            assertEquals(b64(commit), request.get("commit").asText());
+        }
+        Store.JoinRow row = store.joinOf("uid-a", requestId).orElseThrow();
+        assertArrayEquals(commit, row.commit(), "the relay keeps the commit");
+        assertNull(row.opener(), "nobody opened it yet");
+    }
+
+    @Test
+    void firstOpenWinsSecondTaken() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone first = device("uid-a", "first");
+        Phone second = device("uid-a", "second");
+        store.approve(pc.id, first.id);
+        store.approve(pc.id, second.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, first, second);
+
+        open(first.peer, requestId, joiner.peer);
+        second.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(second.peer.nextText(), "join-open", "taken");
+        first.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(first.peer.nextText(), "join-open", "taken");
+        pc.control.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(pc.control.nextText(), "join-open", "taken");
+        assertEquals(first.id, store.joinOf("uid-a", requestId).orElseThrow().opener());
+        quiet(joiner.peer);                                  // one nonce only reached the joiner
+    }
+
+    @Test
+    void nonceGoesToJoinerOnly() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        Phone other = device("uid-a", "other approver");
+        store.approve(pc.id, approver.id);
+        store.approve(pc.id, other.id);
+        Phone bystander = device("uid-a", "bystander");
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver, other);
+
+        open(approver.peer, requestId, joiner.peer);
+        for (Phone phone : List.of(approver, other, bystander)) quiet(phone.peer);
+    }
+
+    @Test
+    void revealGoesToOpenerOnly() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        Phone other = device("uid-a", "other approver");
+        store.approve(pc.id, approver.id);
+        store.approve(pc.id, other.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver, other);
+
+        openAndReveal(approver.peer, requestId, joiner.peer);
+        for (Phone phone : List.of(other, joiner)) quiet(phone.peer);
+        assertTrue(store.joinOf("uid-a", requestId).orElseThrow().revealed());
+
+        // Only the joiner reveals its own request.
+        Phone stranger = device("uid-a", "stranger");
+        String second = join(stranger, pc, approver, other);
+        open(approver.peer, second, stranger.peer);
+        joiner.peer.text(msg("join-reveal", "requestId", second, "salt", b64(bytes(32))));
+        assertReason(joiner.peer.nextText(), "join-reveal", "unknown-request");
+        quiet(approver.peer);
+    }
+
+    @Test
+    void revealBeforeNonceRefused() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver);
+
+        joiner.peer.text(msg("join-reveal", "requestId", requestId, "salt", b64(bytes(32))));
+        assertReason(joiner.peer.nextText(), "join-reveal", "bad-state");
+        quiet(approver.peer);
+        assertFalse(store.joinOf("uid-a", requestId).orElseThrow().revealed());
+
+        openAndReveal(approver.peer, requestId, joiner.peer);     // the right order still works
+    }
+
+    @Test
+    void revealTwiceRefused() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver);
+
+        openAndReveal(approver.peer, requestId, joiner.peer);
+        joiner.peer.text(msg("join-reveal", "requestId", requestId, "salt", b64(bytes(32))));
+        assertReason(joiner.peer.nextText(), "join-reveal", "bad-state");
+        quiet(approver.peer);                                // the second salt never reached the opener
+    }
+
+    @Test
+    void onlyOpenerMayAnswer() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone opener = device("uid-a", "opener");
+        Phone other = device("uid-a", "other");
+        store.approve(pc.id, opener.id);
+        store.approve(pc.id, other.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, opener, other);
+
+        // Nobody opened it: nobody may answer.
+        opener.peer.text(msg("refuse", "requestId", requestId));
+        assertReason(opener.peer.nextText(), "refuse", "not-opener");
+
+        openAndReveal(opener.peer, requestId, joiner.peer);
+        other.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertReason(other.peer.nextText(), "approve", "not-opener");
+        other.peer.text(msg("refuse", "requestId", requestId));
+        assertReason(other.peer.nextText(), "refuse", "not-opener");
+        pc.control.text(msg("refuse", "requestId", requestId));           // the PC did not open it either
+        Peer otherSocket = hello("uid-a", opener.id, new Keys(opener.priv, opener.pub));
+        otherSocket.text(msg("refuse", "requestId", requestId));           // the opener's device, another socket
+        assertReason(otherSocket.nextText(), "refuse", "not-opener");
+        assertTrue(store.joinOf("uid-a", requestId).isPresent(), "still waiting for its opener");
+
+        opener.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(joiner.peer.nextText()));
+        assertTrue(store.isApproved(pc.id, joiner.id));
+    }
+
+    @Test
+    void approveBeforeRevealRefused() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver);
+
+        open(approver.peer, requestId, joiner.peer);
+        approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertReason(approver.peer.nextText(), "approve", "bad-state");
+        assertFalse(store.isApproved(pc.id, joiner.id));
+        quiet(joiner.peer);
+
+        reveal(joiner.peer, requestId, approver.peer);
+        approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(joiner.peer.nextText()));
+    }
+
+    @Test
+    void openerGoneDropsRequestAndTellsJoiner() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        Phone other = device("uid-a", "other");
+        store.approve(pc.id, approver.id);
+        store.approve(pc.id, other.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver, other);
+
+        open(approver.peer, requestId, joiner.peer);
+        approver.peer.session.close();
+        approver.peer.awaitClose();
+        JsonNode refused = node(joiner.peer.nextText());
+        assertEquals("join-refused", refused.get("type").asText(), refused.toString());
+        assertEquals(pc.id, refused.get("pcId").asText());
+        assertTrue(store.joinOf("uid-a", requestId).isEmpty(), "the request went");
+        other.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        assertReason(other.peer.nextText(), "join-open", "unknown-request");
+
+        // The joiner may ask again, with a new commit.
+        String again = join(joiner, pc, other);
+        assertFalse(again.equals(requestId), "a new request");
+        openAndReveal(other.peer, again, joiner.peer);
+        other.peer.text(msg("approve", "requestId", again, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(joiner.peer.nextText()));
     }
 
     // ---- helpers
@@ -642,15 +858,65 @@ class AccountSocketTest {
         return new Pc(control, pcId);
     }
 
-    /** {@code joiner} asks to join; the PC and every listed approved phone hear it. Answers the request id. */
+    /**
+     * {@code joiner} asks to join with a fresh commit; the PC and every listed approved phone hear it, commit and all.
+     * Answers the request id.
+     */
     private String join(Phone joiner, Pc pc, Phone... approved) throws Exception {
-        joiner.peer.text(msg("join", "pcId", pc.id));
+        String commit = b64(bytes(32));
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", commit));
         JsonNode pending = node(joiner.peer.nextText());
-        assertEquals("join-pending", pending.get("type").asText());
+        assertEquals("join-pending", pending.get("type").asText(), pending.toString());
         String requestId = pending.get("requestId").asText();
-        assertEquals(requestId, node(pc.control.nextText()).get("requestId").asText());
-        for (Phone phone : approved) assertEquals(requestId, node(phone.peer.nextText()).get("requestId").asText());
+        JsonNode toPc = node(pc.control.nextText());
+        assertEquals(requestId, toPc.get("requestId").asText());
+        assertEquals(commit, toPc.get("commit").asText());
+        for (Phone phone : approved) {
+            JsonNode request = node(phone.peer.nextText());
+            assertEquals(requestId, request.get("requestId").asText());
+            assertEquals(commit, request.get("commit").asText());
+        }
         return requestId;
+    }
+
+    /** {@code opener} opens the request with a fresh nonce; the joiner's socket hears it. Answers the nonce. */
+    private String open(Peer opener, String requestId, Peer joiner) throws Exception {
+        String nonce = b64(bytes(32));
+        opener.text(msg("join-open", "requestId", requestId, "nonce", nonce));
+        JsonNode got = node(joiner.nextText());
+        assertEquals("join-nonce", got.get("type").asText(), got.toString());
+        assertEquals(requestId, got.get("requestId").asText());
+        assertEquals(nonce, got.get("nonce").asText());
+        return nonce;
+    }
+
+    /** The joiner reveals its salt; the opener hears it. Answers the salt. */
+    private String reveal(Peer joiner, String requestId, Peer opener) throws Exception {
+        String salt = b64(bytes(32));
+        joiner.text(msg("join-reveal", "requestId", requestId, "salt", salt));
+        JsonNode got = node(opener.nextText());
+        assertEquals("join-reveal", got.get("type").asText(), got.toString());
+        assertEquals(requestId, got.get("requestId").asText());
+        assertEquals(salt, got.get("salt").asText());
+        return salt;
+    }
+
+    private void openAndReveal(Peer opener, String requestId, Peer joiner) throws Exception {
+        open(opener, requestId, joiner);
+        reveal(joiner, requestId, opener);
+    }
+
+    private void assertReason(String text, String of, String reason) throws Exception {
+        JsonNode node = node(text);
+        assertEquals("error", node.get("type").asText(), text);
+        assertEquals(of, node.get("of").asText(), text);
+        assertEquals(reason, node.get("reason").asText(), text);
+    }
+
+    /** Nothing came to the socket before this sentinel's answer. */
+    private void quiet(Peer peer) throws Exception {
+        peer.text(msg("devices"));
+        assertEquals("devices", type(peer.nextText()), "nothing came before the sentinel");
     }
 
     private Peer signedIn(String uid) throws Exception {

@@ -38,8 +38,14 @@ import java.util.concurrent.TimeUnit;
  * {@code busy}. A timer {@link #sweep sweeps} every {@link #SWEEP_EVERY}: a socket not signed in within
  * {@link #AUTH_WAIT}, or whose last token expired {@link #GRACE} ago, is closed.
  *
+ * <p>A join is commit then reveal: the joiner's {@code join} carries a commit to a secret salt, the first approver to
+ * {@code join-open} it (an approved phone or the PC) sends a nonce the relay forwards to the joiner, and the joiner's
+ * {@code join-reveal} salt is forwarded to that opener only. Only the opener's live socket may answer, and
+ * {@code approve} only after the reveal; when it closes first, the request goes and the joiner hears
+ * {@code join-refused}. The store keeps the commit and the opener, never the salt or the nonce.
+ *
  * <p>A phone's {@code approve} or {@code refuse} finds its request in the store ({@link Store#joinOf}, scoped by the
- * uid), so answers survive a relay restart. The PC control socket's account messages ({@link #fromPc}) land here too,
+ * uid). The PC control socket's account messages ({@link #fromPc}) land here too,
  * on the PC's store thread; a removal, release or account deletion tells each connected PC it marked to re-key
  * ({@link Pairings#rekeyNow}).
  */
@@ -116,7 +122,9 @@ final class AccountHub implements AutoCloseable {
         sockets.add(socket);
     }
 
+    /** The socket closed; the join requests it opened go, and their joiners hear it (on its store thread). */
     void closed(AccountSocket socket) {
+        List<Opened> gone;
         synchronized (this) {
             socket.gone = true;
             sockets.remove(socket);
@@ -128,12 +136,15 @@ final class AccountHub implements AutoCloseable {
                     if (mine.isEmpty()) byUid.remove(uid);
                 }
             }
+            gone = takeOpenedBy(socket);
         }
+        dropOpenedLater(socket.key, gone);
     }
 
     /**
      * Closes the sockets not signed in within {@link #AUTH_WAIT} and those whose last token expired {@link #GRACE}
-     * ago. Runs on the timer; tests call it after moving the clock.
+     * ago, and forgets openers of requests past {@link #JOIN_TTL}. Runs on the timer; tests call it after moving the
+     * clock.
      */
     void sweep() {
         Instant now = clock.instant();
@@ -147,6 +158,7 @@ final class AccountHub implements AutoCloseable {
                     expired.add(socket);
                 }
             }
+            openers.values().removeIf(o -> now.isAfter(o.at().plus(JOIN_TTL)));
         }
         for (AccountSocket socket : late) socket.close(StatusCode.POLICY_VIOLATION, "Not signed in in time");
         for (AccountSocket socket : expired) socket.close(StatusCode.POLICY_VIOLATION, "Token expired");
@@ -195,7 +207,9 @@ final class AccountHub implements AutoCloseable {
             case RelayMessage.RegisterDevice m -> run(socket, "register-device", () -> registerDevice(socket, m));
             case RelayMessage.HelloDevice m -> run(socket, "hello-device", () -> helloDevice(socket, m.deviceId()));
             case RelayMessage.Pcs m -> run(socket, "pcs", () -> pcs(socket));
-            case RelayMessage.Join m -> run(socket, "join", () -> join(socket, m.pcId()));
+            case RelayMessage.Join m -> run(socket, "join", () -> join(socket, m.pcId(), RelayMessage.bytes(m.commit())));
+            case RelayMessage.JoinOpen m -> run(socket, "join-open", () -> joinOpen(socket, m));
+            case RelayMessage.JoinReveal m -> run(socket, "join-reveal", () -> joinReveal(socket, m));
             case RelayMessage.Approve m -> run(socket, "approve",
                     () -> answer(socket, "approve", m.requestId(), RelayMessage.bytes(m.sealed())));
             case RelayMessage.Refuse m -> run(socket, "refuse", () -> answer(socket, "refuse", m.requestId(), null));
@@ -340,14 +354,14 @@ final class AccountHub implements AutoCloseable {
      * are connected and approved for it. Another account's PC, an unknown one, and one over the caps are all refused
      * alike.
      */
-    private void join(AccountSocket socket, String pcId) {
+    private void join(AccountSocket socket, String pcId, byte[] commit) {
         String uid = socket.uid;
         String deviceId = socket.deviceId;
         if (deviceId == null) {
             socket.send(new RelayMessage.AccountError("join", "no-device"));
             return;
         }
-        Optional<Store.JoinRow> added = store.addJoin(uid, pcId, deviceId);
+        Optional<Store.JoinRow> added = store.addJoin(uid, pcId, deviceId, commit);
         if (added.isEmpty()) {
             socket.send(new RelayMessage.AccountError("join", "refused"));
             return;
@@ -355,7 +369,7 @@ final class AccountHub implements AutoCloseable {
         Store.JoinRow row = added.get();
         socket.send(new RelayMessage.JoinPending(row.requestId(), row.pcId()));
         RelayMessage.JoinRequest request = new RelayMessage.JoinRequest(row.requestId(), row.pcId(), row.deviceId(),
-                row.deviceName(), row.publicKey());
+                row.deviceName(), row.publicKey(), row.commit());
         pairings.toPc(row.pcId(), request);
         for (AccountSocket other : socketsOf(uid)) {
             String otherDevice = other.deviceId;
@@ -366,10 +380,184 @@ final class AccountHub implements AutoCloseable {
         RelayServer.log("join-asked", Map.of("pcId", row.pcId()));
     }
 
+    // ---- commit then reveal. The joiner committed to a salt in its join; the first approver to open the request sends
+    // a nonce, which the relay forwards to the joiner; the joiner then reveals its salt, which the relay forwards to
+    // that opener only. The relay stores the commit and who opened, never the nonce or the salt. Only the opener's live
+    // socket may answer; if it closes first, the request goes and the joiner hears join-refused.
+
+    /** A join request an approver opened: the one live socket (a phone's or the PC's) that may answer it. */
+    private record Opened(String requestId, String pcId, String uid, String opener, AccountSocket socket, PcLink link,
+                          Instant at) {
+        void send(RelayMessage message) {
+            if (socket != null) socket.send(message);
+            else link.answer(message);
+        }
+    }
+
+    /** By request id. Guarded by this. */
+    private final Map<String, Opened> openers = new HashMap<>();
+
+    /** Entries older than a join request's life are dropped by {@link #sweep}; the store dropped the request. */
+    static final Duration JOIN_TTL = Duration.ofMinutes(10);
+
+    /** An approved device of the account opens a join request with its nonce. */
+    private void joinOpen(AccountSocket socket, RelayMessage.JoinOpen m) {
+        String uid = socket.uid;
+        String deviceId = socket.deviceId;
+        if (deviceId == null) {
+            socket.send(new RelayMessage.AccountError("join-open", "no-device"));
+            return;
+        }
+        Optional<Store.JoinRow> found = store.joinOf(uid, m.requestId());
+        if (found.isEmpty()) {
+            socket.send(new RelayMessage.AccountError("join-open", "unknown-request"));
+            return;
+        }
+        Store.JoinRow row = found.get();
+        if (row.deviceId().equals(deviceId)) {
+            socket.send(new RelayMessage.AccountError("join-open", "self"));
+            return;
+        }
+        if (!store.isApproved(row.pcId(), deviceId)) {
+            socket.send(new RelayMessage.AccountError("join-open", "not-approved"));
+            return;
+        }
+        if (!store.openJoin(row.pcId(), m.requestId(), deviceId)) {
+            socket.send(new RelayMessage.AccountError("join-open", "taken"));
+            return;
+        }
+        opened(new Opened(m.requestId(), row.pcId(), uid, deviceId, socket, null, clock.instant()), row.deviceId(),
+                m.nonce());
+    }
+
+    /** The PC opens a join request of its own with its nonce. */
+    private void pcJoinOpen(PcLink link, RelayMessage.JoinOpen m) {
+        Optional<String> owner = store.ownerOf(link.pcId);
+        Optional<Store.JoinRow> found = owner.flatMap(uid -> store.joinOf(uid, m.requestId()))
+                .filter(row -> row.pcId().equals(link.pcId));
+        if (found.isEmpty()) {
+            link.answer(new RelayMessage.AccountError("join-open", "unknown-request"));
+            return;
+        }
+        if (!store.openJoin(link.pcId, m.requestId(), Store.PC_OPENER)) {
+            link.answer(new RelayMessage.AccountError("join-open", "taken"));
+            return;
+        }
+        opened(new Opened(m.requestId(), link.pcId, owner.get(), Store.PC_OPENER, null, link, clock.instant()),
+                found.get().deviceId(), m.nonce());
+    }
+
     /**
-     * An approved device answers a join request of its own account: {@code sealed} non-null approves (the requester
-     * is approved and gets the pairing, now if connected, else on its next {@code hello-device}), null refuses (the
-     * requester hears it if connected).
+     * The store marked the request opened by {@code entry}: remember its socket and send the nonce to the joiner's
+     * newest socket. If the opener's socket closed meanwhile, the request goes at once.
+     */
+    private void opened(Opened entry, String joiner, String nonce) {
+        boolean live;
+        synchronized (this) {
+            live = entry.socket() != null ? !entry.socket().gone : !entry.link().closed;
+            if (live) openers.put(entry.requestId(), entry);
+        }
+        if (!live) {
+            dropOpened(List.of(entry));
+            return;
+        }
+        AccountSocket to = newestSocket(entry.uid(), joiner);
+        if (to != null) to.send(new RelayMessage.JoinNonce(entry.requestId(), nonce));
+        RelayServer.log("join-opened", Map.of("pcId", entry.pcId()));
+    }
+
+    /** The joiner reveals its salt: forwarded to the opener only, once, and only after the request was opened. */
+    private void joinReveal(AccountSocket socket, RelayMessage.JoinReveal m) {
+        String uid = socket.uid;
+        String deviceId = socket.deviceId;
+        if (deviceId == null) {
+            socket.send(new RelayMessage.AccountError("join-reveal", "no-device"));
+            return;
+        }
+        Optional<Store.JoinRow> found = store.joinOf(uid, m.requestId()).filter(row -> row.deviceId().equals(deviceId));
+        if (found.isEmpty()) {
+            socket.send(new RelayMessage.AccountError("join-reveal", "unknown-request"));
+            return;
+        }
+        String pcId = found.get().pcId();
+        Optional<String> opener = store.revealJoin(pcId, m.requestId(), deviceId);
+        if (opener.isEmpty()) {
+            socket.send(new RelayMessage.AccountError("join-reveal", "bad-state"));
+            return;
+        }
+        Opened entry;
+        synchronized (this) {
+            entry = openers.get(m.requestId());
+        }
+        if (entry == null || !entry.opener().equals(opener.get())) {
+            // Its opener is gone (or opened before a relay restart): nobody can answer it any more.
+            dropOpened(List.of(new Opened(m.requestId(), pcId, uid, opener.get(), null, null, clock.instant())));
+            return;
+        }
+        entry.send(new RelayMessage.JoinReveal(m.requestId(), m.salt()));
+        RelayServer.log("join-revealed", Map.of("pcId", pcId));
+    }
+
+    /** The live opener of the request, if any. */
+    private synchronized Opened openerOf(String requestId) {
+        return openers.get(requestId);
+    }
+
+    private synchronized void forgetOpener(String requestId) {
+        openers.remove(requestId);
+    }
+
+    /** Deletes each request its opener left, and tells each joiner (if connected) {@code join-refused}. */
+    private void dropOpened(List<Opened> gone) {
+        for (Opened o : gone) {
+            Optional<String> joiner = store.dropOpenedJoin(o.pcId(), o.requestId(), o.opener());
+            if (joiner.isEmpty()) continue;              // answered or expired meanwhile
+            tellRefused(o.uid(), o.pcId(), joiner.get());
+            RelayServer.log("join-opener-gone", Map.of("pcId", o.pcId()));
+        }
+    }
+
+    /** Runs {@link #dropOpened} on a store thread; called when an opener's socket closed. */
+    private void dropOpenedLater(String key, List<Opened> gone) {
+        if (gone.isEmpty()) return;
+        boolean queued = work.submit(key, () -> {
+            try {
+                dropOpened(gone);
+            } catch (RuntimeException e) {
+                RelayServer.log("join-drop-failed", Map.of("error", e.getClass().getSimpleName()));
+            }
+        });
+        if (!queued) RelayServer.log("join-drop-refused", Map.of("reason", "store queue full"));
+    }
+
+    /** Removes and returns the requests the closing socket opened. */
+    private List<Opened> takeOpenedBy(Object closing) {
+        List<Opened> gone = new ArrayList<>();
+        var it = openers.values().iterator();
+        while (it.hasNext()) {
+            Opened o = it.next();
+            if (o.socket() == closing || o.link() == closing) {
+                gone.add(o);
+                it.remove();
+            }
+        }
+        return gone;
+    }
+
+    /** The PC's control socket closed: the requests it opened go, and their joiners hear it. */
+    void pcClosed(PcLink link) {
+        link.closed = true;
+        List<Opened> gone;
+        synchronized (this) {
+            gone = takeOpenedBy(link);
+        }
+        dropOpenedLater("pc-" + link.pcId, gone);
+    }
+
+    /**
+     * An approved device answers a join request of its own account that it opened: {@code sealed} non-null approves
+     * (only after the joiner's reveal; the requester is approved and gets the pairing, now if connected, else on its
+     * next {@code hello-device}), null refuses (the requester hears it if connected).
      */
     private void answer(AccountSocket socket, String of, String requestId, byte[] sealed) {
         String uid = socket.uid;
@@ -392,16 +580,26 @@ final class AccountHub implements AutoCloseable {
             socket.send(new RelayMessage.AccountError(of, "not-approved"));
             return;
         }
+        Opened opener = openerOf(requestId);
+        if (opener == null || opener.socket() != socket) {
+            socket.send(new RelayMessage.AccountError(of, "not-opener"));
+            return;
+        }
+        if (sealed != null && !request.revealed()) {
+            socket.send(new RelayMessage.AccountError(of, "bad-state"));
+            return;
+        }
         // The approver holds the pairing the PC is about to drop; the request stays, to answer after the re-key.
         if (store.rekeyDue(request.pcId())) {
             socket.send(new RelayMessage.AccountError(of, "rekey-due"));
             return;
         }
-        Optional<String> answered = store.answerJoin(request.pcId(), requestId, sealed != null);
+        Optional<String> answered = store.answerJoin(request.pcId(), requestId, deviceId, sealed != null);
         if (answered.isEmpty()) {
             socket.send(new RelayMessage.AccountError(of, "expired"));
             return;
         }
+        forgetOpener(requestId);
         joinAnswered(uid, request.pcId(), answered.get(), sealed);
     }
 
@@ -416,20 +614,29 @@ final class AccountHub implements AutoCloseable {
             deliverSealed(uid, requester);
             RelayServer.log("join-approved", Map.of("pcId", pcId));
         } else {
-            for (AccountSocket other : socketsOf(uid)) {
-                if (requester.equals(other.deviceId)) other.send(new RelayMessage.JoinRefused(pcId));
-            }
+            tellRefused(uid, pcId, requester);
             RelayServer.log("join-refused", Map.of("pcId", pcId));
+        }
+    }
+
+    /** Tells each connected socket of {@code uid}'s device {@code requester} that its join of the PC was refused. */
+    private void tellRefused(String uid, String pcId, String requester) {
+        for (AccountSocket other : socketsOf(uid)) {
+            if (requester.equals(other.deviceId)) other.send(new RelayMessage.JoinRefused(pcId));
         }
     }
 
     // ---- the PC control socket's account messages. They run on the PC's store thread (Pairings), in the order the
     // PC sent them; each acts on the PC's own pcId only, and an account comes only from a verified ID token.
 
-    /** A {@code claim}, {@code release}, {@code approve}, {@code refuse} or {@code device-approved} from the PC. */
+    /**
+     * A {@code claim}, {@code release}, {@code join-open}, {@code approve}, {@code refuse} or {@code device-approved}
+     * from the PC.
+     */
     void fromPc(PcLink link, RelayMessage message) {
         switch (message) {
             case RelayMessage.Claim m -> pcClaim(link, m);
+            case RelayMessage.JoinOpen m -> pcJoinOpen(link, m);
             case RelayMessage.Release m -> pcRelease(link);
             case RelayMessage.Approve m -> pcAnswer(link, m.requestId(), RelayMessage.bytes(m.sealed()));
             case RelayMessage.Refuse m -> pcAnswer(link, m.requestId(), null);
@@ -469,21 +676,31 @@ final class AccountHub implements AutoCloseable {
     }
 
     /**
-     * The PC answers a join request of its own (scoped by its pcId in the store). Ignored while it must re-key: the
-     * pairing it sealed is the one it is about to drop; the request stays, to be answered after {@code rekeyed}.
+     * The PC answers a join request of its own (scoped by its pcId in the store) that it opened; approving needs the
+     * joiner's reveal. Ignored while it must re-key: the pairing it sealed is the one it is about to drop; the request
+     * stays, to be answered after {@code rekeyed}.
      */
     private void pcAnswer(PcLink link, String requestId, byte[] sealed) {
         if (store.rekeyDue(link.pcId)) {
             RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId, "reason", "rekey-due"));
             return;
         }
-        Optional<String> owner = store.ownerOf(link.pcId);
-        Optional<String> requester = owner.isEmpty() ? Optional.empty()
-                : store.answerJoin(link.pcId, requestId, sealed != null);
-        if (requester.isEmpty()) {
-            RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId, "reason", "unknown-request"));
+        Opened opener = openerOf(requestId);
+        if (opener == null || opener.link() != link) {
+            RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId, "reason", "not-opener"));
             return;
         }
+        Optional<String> owner = store.ownerOf(link.pcId);
+        Optional<String> requester = owner.isEmpty() ? Optional.empty()
+                : store.answerJoin(link.pcId, requestId, Store.PC_OPENER, sealed != null);
+        if (requester.isEmpty()) {
+            boolean early = sealed != null && owner.flatMap(uid -> store.joinOf(uid, requestId))
+                    .map(row -> !row.revealed()).orElse(false);
+            RelayServer.log("pc-answer-refused", Map.of("pcId", link.pcId,
+                    "reason", early ? "bad-state" : "unknown-request"));
+            return;
+        }
+        forgetOpener(requestId);
         joinAnswered(owner.get(), link.pcId, requester.get(), sealed);
     }
 
@@ -524,13 +741,19 @@ final class AccountHub implements AutoCloseable {
      * and are sent again on its next {@code hello-device}.
      */
     private void deliverSealed(String uid, String deviceId) {
+        AccountSocket newest = newestSocket(uid, deviceId);
+        if (newest != null) sendSealed(newest);
+    }
+
+    /** The device's newest proved socket, or null when it has none. */
+    private AccountSocket newestSocket(String uid, String deviceId) {
         AccountSocket newest = null;
         for (AccountSocket other : socketsOf(uid)) {
             if (deviceId.equals(other.deviceId) && (newest == null || other.provedSeq > newest.provedSeq)) {
                 newest = other;
             }
         }
-        if (newest != null) sendSealed(newest);
+        return newest;
     }
 
     private void devices(AccountSocket socket) {

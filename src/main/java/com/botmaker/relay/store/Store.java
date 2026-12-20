@@ -64,10 +64,18 @@ public interface Store {
     record DeviceRow(String deviceId, String name, byte[] publicKey, Instant lastSeen) {
     }
 
-    /** A phone asking to join a PC: the PC's owner shows {@code deviceName} and a check code from {@code publicKey}. */
+    /**
+     * A phone asking to join a PC: the PC's owner shows {@code deviceName} and a check code from {@code publicKey}, the
+     * phone's salt (committed to by {@code commit}) and the opener's nonce. {@code opener} is null until an approver
+     * opened it: {@link #PC_OPENER} for the PC, else the approving device's id. {@code revealed}: the joiner sent its
+     * salt (the relay forwarded it and kept nothing of it).
+     */
     record JoinRow(String requestId, String pcId, String deviceId, String deviceName, byte[] publicKey,
-                   Instant created) {
+                   byte[] commit, String opener, boolean revealed, Instant created) {
     }
+
+    /** The {@link JoinRow#opener} of a request the PC itself opened. Never a device id (those are 26 characters). */
+    String PC_OPENER = "pc";
 
     /** Creates the account row, or marks it seen now. */
     void touchAccount(String uid);
@@ -117,19 +125,40 @@ public interface Store {
     boolean isApproved(String pcId, String deviceId);
 
     /**
-     * {@code uid}'s device asks to join one of {@code uid}'s PCs. A repeat from the same device for the same PC returns
-     * the pending request. Empty (and nothing stored) when the PC or the device is not {@code uid}'s, or when 3
-     * requests are pending for the PC or 10 for the account.
+     * {@code uid}'s device asks to join one of {@code uid}'s PCs, committed to {@code commit}. A repeat from the same
+     * device for the same PC returns the pending request: with the new commit while nobody opened it (the phone may
+     * have lost its salt), unchanged once opened. Empty (and nothing stored) when the PC or the device is not
+     * {@code uid}'s, or when 3 requests are pending for the PC or 10 for the account.
      */
-    Optional<JoinRow> addJoin(String uid, String pcId, String deviceId);
+    Optional<JoinRow> addJoin(String uid, String pcId, String deviceId, byte[] commit);
 
     /**
-     * Answers a live join request of the PC {@code pcId}, and deletes it (approved or refused). {@code approved} also
-     * records the approval, like {@link #approve}; the caller then {@link #putSealed puts} the sealed pairing. Returns
-     * the asking device's id; empty, and nothing changed, when the request does not exist, expired, or belongs to
-     * another PC.
+     * {@code opener} ({@link #PC_OPENER} or a device id) opens a live, unopened join request of the PC {@code pcId}.
+     * True when it did; false, and nothing changed, when it is unknown, expired, of another PC, or opened already.
      */
-    Optional<String> answerJoin(String pcId, String requestId, boolean approved);
+    boolean openJoin(String pcId, String requestId, String opener);
+
+    /**
+     * The joiner {@code deviceId} revealed its salt for its live request of the PC {@code pcId}: marks it revealed.
+     * Returns the opener; empty, and nothing changed, when the request is not that device's, not opened yet, or
+     * revealed already.
+     */
+    Optional<String> revealJoin(String pcId, String requestId, String deviceId);
+
+    /**
+     * Its {@code opener} answers a live join request of the PC {@code pcId}, and deletes it (approved or refused).
+     * {@code approved} needs the request revealed, and also records the approval, like {@link #approve}; the caller
+     * then {@link #putSealed puts} the sealed pairing. Returns the asking device's id; empty, and nothing changed,
+     * when the request does not exist, expired, belongs to another PC, was opened by another (or nobody), or is
+     * approved before its reveal.
+     */
+    Optional<String> answerJoin(String pcId, String requestId, String opener, boolean approved);
+
+    /**
+     * The opener {@code opener} left: deletes the PC's join request it opened. Returns the asking device's id; empty
+     * when there was no such request (answered, expired, or not that opener's).
+     */
+    Optional<String> dropOpenedJoin(String pcId, String requestId, String opener);
 
     /**
      * A live join request of {@code uid}'s (its device and its PC are both {@code uid}'s); empty for another account's

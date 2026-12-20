@@ -278,6 +278,8 @@ final class Pairings implements AutoCloseable {
         }
         if (wasCurrent) RelayServer.log("pc-disconnected", Map.of("pcId", link.pcId));
         closeAll(orphans, "The PC left");
+        AccountHub hub = accounts;
+        if (hub != null) hub.pcClosed(link);
     }
 
     /**

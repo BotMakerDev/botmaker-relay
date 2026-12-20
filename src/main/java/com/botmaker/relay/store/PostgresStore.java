@@ -62,6 +62,7 @@ public final class PostgresStore implements Store {
             if (!exists) s.execute("create schema if not exists pilot");
             s.execute(schemaSql("/schema-v1.sql"));
             s.execute(schemaSql("/schema-v2.sql"));
+            s.execute(schemaSql("/schema-v3.sql"));
         } catch (SQLException e) {
             throw new StoreException("Cannot apply the database schema", e);
         }
@@ -430,16 +431,16 @@ public final class PostgresStore implements Store {
      * owner's devices ask for it) never pass the caps together.
      */
     @Override
-    public Optional<JoinRow> addJoin(String uid, String pcId, String deviceId) {
+    public Optional<JoinRow> addJoin(String uid, String pcId, String deviceId, byte[] commit) {
         return tx("Cannot add a join request", c -> {
             if (strings(c, "select uid from pilot.accounts where uid = ? for update", uid).isEmpty()) {
                 return Optional.<JoinRow>empty();
             }
-            return addJoinLocked(c, uid, pcId, deviceId);
+            return addJoinLocked(c, uid, pcId, deviceId, commit);
         });
     }
 
-    private Optional<JoinRow> addJoinLocked(Connection c, String uid, String pcId, String deviceId)
+    private Optional<JoinRow> addJoinLocked(Connection c, String uid, String pcId, String deviceId, byte[] commit)
             throws SQLException {
         // The device and the PC must both be this uid's.
         String name;
@@ -453,13 +454,21 @@ public final class PostgresStore implements Store {
                 key = rows.getBytes(2);
             }
         }
-        try (PreparedStatement q = c.prepareStatement("select id, created from pilot.join_requests "
-                + "where pc_id = ? and device_id = ? and " + JOIN_LIVE + " order by created limit 1")) {
+        try (PreparedStatement q = c.prepareStatement("select id, created, commitment, opener, revealed "
+                + "from pilot.join_requests where pc_id = ? and device_id = ? and " + JOIN_LIVE
+                + " order by created limit 1 for update")) {
             bind(q, pcId, deviceId);
             try (ResultSet rows = q.executeQuery()) {
                 if (rows.next()) {
-                    return Optional.of(new JoinRow(rows.getString(1), pcId, deviceId, name, key,
-                            rows.getTimestamp(2).toInstant()));
+                    String requestId = rows.getString(1);
+                    String opener = rows.getString(4);
+                    byte[] kept = rows.getBytes(3);
+                    if (opener == null) {           // nobody opened it: the new commit replaces the old
+                        exec(c, "update pilot.join_requests set commitment = ? where id = ?", commit, requestId);
+                        kept = commit.clone();
+                    }
+                    return Optional.of(new JoinRow(requestId, pcId, deviceId, name, key, kept, opener,
+                            rows.getBoolean(5), rows.getTimestamp(2).toInstant()));
                 }
             }
         }
@@ -472,12 +481,13 @@ public final class PostgresStore implements Store {
             return Optional.empty();
         }
         String requestId = Ids.joinId();
-        try (PreparedStatement q = c.prepareStatement(
-                "insert into pilot.join_requests (id, pc_id, device_id) values (?, ?, ?) returning created")) {
-            bind(q, requestId, pcId, deviceId);
+        try (PreparedStatement q = c.prepareStatement("insert into pilot.join_requests (id, pc_id, device_id, "
+                + "commitment) values (?, ?, ?, ?) returning created")) {
+            bind(q, requestId, pcId, deviceId, commit);
             try (ResultSet rows = q.executeQuery()) {
                 rows.next();
-                return Optional.of(new JoinRow(requestId, pcId, deviceId, name, key, rows.getTimestamp(1).toInstant()));
+                return Optional.of(new JoinRow(requestId, pcId, deviceId, name, key, commit.clone(), null, false,
+                        rows.getTimestamp(1).toInstant()));
             }
         }
     }
@@ -493,10 +503,24 @@ public final class PostgresStore implements Store {
     }
 
     @Override
-    public Optional<String> answerJoin(String pcId, String requestId, boolean approved) {
+    public boolean openJoin(String pcId, String requestId, String opener) {
+        return tx("Cannot open a join request", c -> exec(c, "update pilot.join_requests set opener = ? "
+                + "where id = ? and pc_id = ? and opener is null and " + JOIN_LIVE, opener, requestId, pcId) == 1);
+    }
+
+    @Override
+    public Optional<String> revealJoin(String pcId, String requestId, String deviceId) {
+        return tx("Cannot reveal a join request", c -> strings(c, "update pilot.join_requests set revealed = true "
+                        + "where id = ? and pc_id = ? and device_id = ? and opener is not null and not revealed and "
+                        + JOIN_LIVE + " returning opener", requestId, pcId, deviceId).stream().findFirst());
+    }
+
+    @Override
+    public Optional<String> answerJoin(String pcId, String requestId, String opener, boolean approved) {
         return tx("Cannot answer a join request", c -> {
             List<String> devices = strings(c, "delete from pilot.join_requests where id = ? and pc_id = ? and "
-                    + JOIN_LIVE + " returning device_id", requestId, pcId);
+                    + "opener = ? and (revealed or not ?) and " + JOIN_LIVE + " returning device_id",
+                    requestId, pcId, opener, approved);
             if (devices.isEmpty()) return Optional.<String>empty();
             if (approved) approveIn(c, pcId, devices.get(0));
             return Optional.of(devices.get(0));
@@ -504,8 +528,16 @@ public final class PostgresStore implements Store {
     }
 
     @Override
+    public Optional<String> dropOpenedJoin(String pcId, String requestId, String opener) {
+        return tx("Cannot drop a join request", c -> strings(c, "delete from pilot.join_requests where id = ? and "
+                + "pc_id = ? and opener = ? and " + JOIN_LIVE + " returning device_id", requestId, pcId, opener)
+                .stream().findFirst());
+    }
+
+    @Override
     public Optional<JoinRow> joinOf(String uid, String requestId) {
-        String sql = "select r.pc_id, r.device_id, d.name, d.public_key, r.created from pilot.join_requests r "
+        String sql = "select r.pc_id, r.device_id, d.name, d.public_key, r.created, r.commitment, r.opener, "
+                + "r.revealed from pilot.join_requests r "
                 + "join pilot.devices d on d.device_id = r.device_id "
                 + "join pilot.pcs p on p.pc_id = r.pc_id and p.owner_uid = d.uid "
                 + "where r.id = ? and d.uid = ? and r." + JOIN_LIVE;
@@ -514,7 +546,8 @@ public final class PostgresStore implements Store {
             try (ResultSet rows = q.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 return Optional.of(new JoinRow(requestId, rows.getString(1), rows.getString(2), rows.getString(3),
-                        rows.getBytes(4), rows.getTimestamp(5).toInstant()));
+                        rows.getBytes(4), rows.getBytes(6), rows.getString(7), rows.getBoolean(8),
+                        rows.getTimestamp(5).toInstant()));
             }
         } catch (SQLException e) {
             throw new StoreException("Cannot read a join request", e);

@@ -171,6 +171,11 @@ class PcLinkAccountTest {
         String requestId = join(joiner, pc);
 
         byte[] sealed = bytes(80);
+        other.control.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        JsonNode error = node(other.control.nextText());
+        assertEquals("error", error.get("type").asText(), "not its request: it cannot open it");
+        assertEquals("unknown-request", error.get("reason").asText());
+        openAndReveal(pc, requestId, joiner);
         other.control.text(msg("approve", "requestId", requestId, "sealed", b64(sealed)));   // not its request
         other.control.text(msg("refuse", "requestId", requestId));
         pc.control.text(msg("approve", "requestId", requestId, "sealed", b64(sealed)));
@@ -183,6 +188,7 @@ class PcLinkAccountTest {
 
         Phone refused = device("uid-a", "refused");
         String refusedId = join(refused, pc);
+        open(pc, refusedId, refused);
         pc.control.text(msg("refuse", "requestId", refusedId));
         JsonNode answer = node(refused.peer.nextText());
         assertEquals("join-refused", answer.get("type").asText());
@@ -197,11 +203,52 @@ class PcLinkAccountTest {
         store.approve(pc.id, approver.id);
         Phone joiner = device("uid-a", "joiner");
         // Asked before a relay restart: this relay never fanned it out, only the store holds it.
-        String requestId = store.addJoin("uid-a", pc.id, joiner.id).orElseThrow().requestId();
+        String requestId = store.addJoin("uid-a", pc.id, joiner.id, bytes(32)).orElseThrow().requestId();
 
+        String nonce = b64(bytes(32));
+        approver.peer.text(msg("join-open", "requestId", requestId, "nonce", nonce));
+        assertEquals(nonce, node(joiner.peer.nextText()).get("nonce").asText());
+        joiner.peer.text(msg("join-reveal", "requestId", requestId, "salt", b64(bytes(32))));
+        assertEquals("join-reveal", type(approver.peer.nextText()));
         approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
         assertEquals("pairing", type(joiner.peer.nextText()));
         assertTrue(store.isApproved(pc.id, joiner.id));
+    }
+
+    @Test
+    void pcCanOpenAndAnswer() throws Exception {
+        Pc pc = pc("uid-a");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc);
+        assertEquals("join-request", type(approver.peer.nextText()));
+
+        open(pc, requestId, joiner);
+        assertEquals("pc", store.joinOf("uid-a", requestId).orElseThrow().opener());
+        approver.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        JsonNode taken = node(approver.peer.nextText());
+        assertEquals("taken", taken.get("reason").asText(), "the PC opened it first");
+        pc.control.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));   // before the reveal
+        server.pairings().flushStore();
+        assertFalse(store.isApproved(pc.id, joiner.id), "approve before the reveal is ignored");
+        reveal(joiner, requestId, pc);
+        approver.peer.text(msg("refuse", "requestId", requestId));
+        assertEquals("not-opener", node(approver.peer.nextText()).get("reason").asText());
+        pc.control.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(joiner.peer.nextText()));
+        assertTrue(store.isApproved(pc.id, joiner.id));
+
+        // The PC opens another request, then its control socket goes: the request goes and the joiner hears it.
+        Phone second = device("uid-a", "second");
+        String secondId = join(second, pc);
+        open(pc, secondId, second);
+        pc.control.session.close();
+        pc.control.awaitClose();
+        JsonNode refused = node(second.peer.nextText());
+        assertEquals("join-refused", refused.get("type").asText(), refused.toString());
+        assertEquals(pc.id, refused.get("pcId").asText());
+        assertTrue(store.joinOf("uid-a", secondId).isEmpty());
     }
 
     // ---- the re-key gate
@@ -347,6 +394,7 @@ class PcLinkAccountTest {
         Phone joiner = device("uid-a", "joiner");
         String requestId = join(joiner, pc);
         assertEquals("join-request", type(remover.peer.nextText()), "an approved phone hears it too");
+        openAndReveal(pc, requestId, joiner);
         remover.peer.text(msg("remove-device", "deviceId", removed.id));
         assertEquals("devices", type(remover.peer.nextText()));
         assertEquals("rekey-due", type(pc.control.nextText()));
@@ -455,14 +503,41 @@ class PcLinkAccountTest {
 
     /** {@code joiner} asks to join; the PC hears it. Answers the request id. */
     private String join(Phone joiner, Pc pc) throws Exception {
-        joiner.peer.text(msg("join", "pcId", pc.id));
+        String commit = b64(bytes(32));
+        joiner.peer.text(msg("join", "pcId", pc.id, "commit", commit));
         JsonNode pending = node(joiner.peer.nextText());
         assertEquals("join-pending", pending.get("type").asText(), pending.toString());
         String requestId = pending.get("requestId").asText();
         JsonNode request = node(pc.control.nextText());
         assertEquals("join-request", request.get("type").asText());
         assertEquals(requestId, request.get("requestId").asText());
+        assertEquals(commit, request.get("commit").asText());
         return requestId;
+    }
+
+    /** The PC opens the request; the joiner hears the nonce. */
+    private void open(Pc pc, String requestId, Phone joiner) throws Exception {
+        String nonce = b64(bytes(32));
+        pc.control.text(msg("join-open", "requestId", requestId, "nonce", nonce));
+        JsonNode got = node(joiner.peer.nextText());
+        assertEquals("join-nonce", got.get("type").asText(), got.toString());
+        assertEquals(requestId, got.get("requestId").asText());
+        assertEquals(nonce, got.get("nonce").asText());
+    }
+
+    /** The joiner reveals its salt; the PC hears it. */
+    private void reveal(Phone joiner, String requestId, Pc pc) throws Exception {
+        String salt = b64(bytes(32));
+        joiner.peer.text(msg("join-reveal", "requestId", requestId, "salt", salt));
+        JsonNode got = node(pc.control.nextText());
+        assertEquals("join-reveal", got.get("type").asText(), got.toString());
+        assertEquals(requestId, got.get("requestId").asText());
+        assertEquals(salt, got.get("salt").asText());
+    }
+
+    private void openAndReveal(Pc pc, String requestId, Phone joiner) throws Exception {
+        open(pc, requestId, joiner);
+        reveal(joiner, requestId, pc);
     }
 
     private Peer signedIn(String uid) throws Exception {

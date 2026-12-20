@@ -55,6 +55,69 @@ abstract class AccountStoreContract {
         return pc;
     }
 
+    private static final byte[] COMMIT = new byte[32];
+
+    /** {@code uid}'s device asks to join, with a fixed commit. */
+    private static Optional<Store.JoinRow> join(Store s, String uid, String pc, String device) {
+        return s.addJoin(uid, pc, device, COMMIT);
+    }
+
+    /** Opens (as the PC), reveals (as u1's joiner) and answers the request, the way the relay does. */
+    private static Optional<String> answer(Store s, String pc, String requestId, boolean approved) {
+        s.openJoin(pc, requestId, Store.PC_OPENER);
+        s.joinOf("u1", requestId).ifPresent(row -> s.revealJoin(pc, requestId, row.deviceId()));
+        return s.answerJoin(pc, requestId, Store.PC_OPENER, approved);
+    }
+
+    @Test
+    void commitThenRevealStateIsKeptPerRequest() {
+        Store s = store();
+        String pc = ownedPc(s, "u1", "A");
+        String d = device(s, "u1", KEY, "Phone");
+        String approver = device(s, "u1", KEY, "Approver");
+        byte[] first = new byte[32];
+        first[0] = 1;
+        byte[] second = new byte[32];
+        second[0] = 2;
+        Store.JoinRow join = s.addJoin("u1", pc, d, first).orElseThrow();
+        assertArrayEquals(first, join.commit());
+        assertEquals(null, join.opener());
+        assertFalse(join.revealed());
+        Store.JoinRow again = s.addJoin("u1", pc, d, second).orElseThrow();
+        assertEquals(join.requestId(), again.requestId());
+        assertArrayEquals(second, again.commit(), "unopened: a repeat replaces the commit");
+        assertArrayEquals(second, s.joinOf("u1", join.requestId()).orElseThrow().commit());
+
+        String id = join.requestId();
+        assertTrue(s.revealJoin(pc, id, d).isEmpty(), "no reveal before it is opened");
+        assertTrue(s.answerJoin(pc, id, approver, false).isEmpty(), "nobody opened it: nobody answers");
+        assertTrue(s.openJoin(pc, id, approver));
+        assertFalse(s.openJoin(pc, id, Store.PC_OPENER), "opened once only");
+        assertFalse(s.openJoin(pc, id, approver));
+        assertArrayEquals(second, s.addJoin("u1", pc, d, first).orElseThrow().commit(), "opened: the commit stays");
+        assertEquals(approver, s.joinOf("u1", id).orElseThrow().opener());
+
+        assertTrue(s.answerJoin(pc, id, approver, true).isEmpty(), "approve before the reveal");
+        assertTrue(s.revealJoin(pc, id, approver).isEmpty(), "only the joiner reveals");
+        assertEquals(Optional.of(approver), s.revealJoin(pc, id, d));
+        assertTrue(s.revealJoin(pc, id, d).isEmpty(), "revealed once only");
+        assertTrue(s.joinOf("u1", id).orElseThrow().revealed());
+        assertTrue(s.answerJoin(pc, id, Store.PC_OPENER, true).isEmpty(), "not the opener");
+        assertFalse(s.isApproved(pc, d));
+        assertEquals(Optional.of(d), s.answerJoin(pc, id, approver, true));
+        assertTrue(s.isApproved(pc, d));
+
+        // The opener left: the request goes, once.
+        String d2 = device(s, "u1", KEY, "Second");
+        String id2 = join(s, "u1", pc, d2).orElseThrow().requestId();
+        assertTrue(s.dropOpenedJoin(pc, id2, Store.PC_OPENER).isEmpty(), "not opened: nothing dropped");
+        assertTrue(s.openJoin(pc, id2, Store.PC_OPENER));
+        assertTrue(s.dropOpenedJoin(pc, id2, approver).isEmpty(), "another opener drops nothing");
+        assertEquals(Optional.of(d2), s.dropOpenedJoin(pc, id2, Store.PC_OPENER));
+        assertTrue(s.joinOf("u1", id2).isEmpty());
+        assertTrue(s.dropOpenedJoin(pc, id2, Store.PC_OPENER).isEmpty());
+    }
+
     @Test
     void claimRefusedWhenOwnedByAnother() {
         Store s = store();
@@ -136,27 +199,27 @@ abstract class AccountStoreContract {
         List<String> devices = new ArrayList<>();
         for (int i = 0; i < 4; i++) devices.add(device(s, "u1", KEY, "Phone" + i));
 
-        Optional<Store.JoinRow> first = s.addJoin("u1", pcs.get(0), devices.get(0));
+        Optional<Store.JoinRow> first = join(s,"u1", pcs.get(0), devices.get(0));
         assertTrue(first.isPresent());
         assertEquals(pcs.get(0), first.get().pcId());
         assertEquals(devices.get(0), first.get().deviceId());
         assertEquals("Phone0", first.get().deviceName());
         assertArrayEquals(KEY, first.get().publicKey());
         assertEquals(first.get().requestId(),
-                s.addJoin("u1", pcs.get(0), devices.get(0)).orElseThrow().requestId(),
+                join(s,"u1", pcs.get(0), devices.get(0)).orElseThrow().requestId(),
                 "the same device asking again for the same PC is the same request, and not a second slot");
-        assertTrue(s.addJoin("u1", pcs.get(0), devices.get(1)).isPresent());
-        assertTrue(s.addJoin("u1", pcs.get(0), devices.get(2)).isPresent());
-        assertTrue(s.addJoin("u1", pcs.get(0), devices.get(3)).isEmpty(), "a 4th pending request on one PC");
+        assertTrue(join(s,"u1", pcs.get(0), devices.get(1)).isPresent());
+        assertTrue(join(s,"u1", pcs.get(0), devices.get(2)).isPresent());
+        assertTrue(join(s,"u1", pcs.get(0), devices.get(3)).isEmpty(), "a 4th pending request on one PC");
 
         for (int pc = 1; pc <= 2; pc++) {
-            for (int d = 0; d < 3; d++) assertTrue(s.addJoin("u1", pcs.get(pc), devices.get(d)).isPresent());
+            for (int d = 0; d < 3; d++) assertTrue(join(s,"u1", pcs.get(pc), devices.get(d)).isPresent());
         }
-        assertTrue(s.addJoin("u1", pcs.get(3), devices.get(0)).isPresent());      // the 10th of the account
-        assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isEmpty(), "an 11th pending request on one account");
+        assertTrue(join(s,"u1", pcs.get(3), devices.get(0)).isPresent());      // the 10th of the account
+        assertTrue(join(s,"u1", pcs.get(3), devices.get(1)).isEmpty(), "an 11th pending request on one account");
 
-        assertTrue(s.answerJoin(pcs.get(0), first.get().requestId(), false).isPresent());  // refused: slot free
-        assertTrue(s.addJoin("u1", pcs.get(3), devices.get(1)).isPresent());
+        assertTrue(answer(s,pcs.get(0), first.get().requestId(), false).isPresent());  // refused: slot free
+        assertTrue(join(s,"u1", pcs.get(3), devices.get(1)).isPresent());
     }
 
     @Test
@@ -166,13 +229,13 @@ abstract class AccountStoreContract {
         String free = pc(s);
         String theirs = device(s, "u2", KEY, "Theirs");
         String mine = device(s, "u1", KEY, "Mine");
-        assertTrue(s.addJoin("u2", pc, theirs).isEmpty(), "u2 asks to join u1's PC");
-        assertTrue(s.addJoin("u1", pc, theirs).isEmpty(), "u1 names u2's device");
-        assertTrue(s.addJoin("u1", free, mine).isEmpty(), "a PC nobody owns");
-        assertTrue(s.addJoin("u1", Ids.pcId(), mine).isEmpty(), "an unknown PC");
-        assertTrue(s.addJoin("u1", pc, "no-such-device").isEmpty());
+        assertTrue(join(s,"u2", pc, theirs).isEmpty(), "u2 asks to join u1's PC");
+        assertTrue(join(s,"u1", pc, theirs).isEmpty(), "u1 names u2's device");
+        assertTrue(join(s,"u1", free, mine).isEmpty(), "a PC nobody owns");
+        assertTrue(join(s,"u1", Ids.pcId(), mine).isEmpty(), "an unknown PC");
+        assertTrue(join(s,"u1", pc, "no-such-device").isEmpty());
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "the refused asks left no row");
-        assertTrue(s.addJoin("u1", pc, mine).isPresent());
+        assertTrue(join(s,"u1", pc, mine).isPresent());
     }
 
     @Test
@@ -181,25 +244,25 @@ abstract class AccountStoreContract {
         String pc = ownedPc(s, "u1", "A");
         String otherPc = ownedPc(s, "u2", "B");
         String d = device(s, "u1", KEY, "Phone");
-        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
+        Store.JoinRow join = join(s,"u1", pc, d).orElseThrow();
 
-        assertTrue(s.answerJoin(otherPc, join.requestId(), true).isEmpty(), "another PC answers: refused");
-        assertTrue(s.answerJoin(otherPc, join.requestId(), false).isEmpty());
+        assertTrue(answer(s,otherPc, join.requestId(), true).isEmpty(), "another PC answers: refused");
+        assertTrue(answer(s,otherPc, join.requestId(), false).isEmpty());
         assertFalse(s.isApproved(pc, d));
-        assertEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "still pending");
-        assertTrue(s.answerJoin(pc, "no-such-request", true).isEmpty(), "an unknown request");
+        assertEquals(join.requestId(), join(s,"u1", pc, d).orElseThrow().requestId(), "still pending");
+        assertTrue(answer(s,pc, "no-such-request", true).isEmpty(), "an unknown request");
 
-        assertEquals(Optional.of(d), s.answerJoin(pc, join.requestId(), true), "the right PC approves: the asker");
+        assertEquals(Optional.of(d), answer(s,pc, join.requestId(), true), "the right PC approves: the asker");
         assertTrue(s.isApproved(pc, d), "approving records the approval");
-        assertTrue(s.answerJoin(pc, join.requestId(), true).isEmpty(), "answered once: the row is gone");
+        assertTrue(answer(s,pc, join.requestId(), true).isEmpty(), "answered once: the row is gone");
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "nothing left to expire");
 
         s.removeDevice("u1", d);
         String d2 = device(s, "u1", KEY, "Other");
-        Store.JoinRow second = s.addJoin("u1", pc, d2).orElseThrow();
-        assertEquals(Optional.of(d2), s.answerJoin(pc, second.requestId(), false), "a refusal answers too");
+        Store.JoinRow second = join(s,"u1", pc, d2).orElseThrow();
+        assertEquals(Optional.of(d2), answer(s,pc, second.requestId(), false), "a refusal answers too");
         assertFalse(s.isApproved(pc, d2), "a refusal approves nothing");
-        assertNotEquals(second.requestId(), s.addJoin("u1", pc, d2).orElseThrow().requestId(), "the row was deleted");
+        assertNotEquals(second.requestId(), join(s,"u1", pc, d2).orElseThrow().requestId(), "the row was deleted");
     }
 
     @Test
@@ -254,7 +317,7 @@ abstract class AccountStoreContract {
         s.approve(a, d1);
         s.approve(b, d1);
         s.approve(a, d2);
-        s.addJoin("u1", c, d1);
+        join(s,"u1", c, d1);
         assertFalse(s.rekeyDue(a));
 
         assertEquals(List.of(), s.removeDevice("u2", d1), "another account removes nothing");
@@ -317,7 +380,7 @@ abstract class AccountStoreContract {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
         String d = device(s, "u1", new byte[]{9, 8}, "Phone");
-        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
+        Store.JoinRow join = join(s,"u1", pc, d).orElseThrow();
 
         Store.JoinRow found = s.joinOf("u1", join.requestId()).orElseThrow();
         assertEquals(pc, found.pcId());
@@ -389,7 +452,7 @@ abstract class AccountStoreContract {
         String otherDevice = device(s, "u2", KEY, "Theirs");
         s.approve(a, d);
         s.putSealed(a, d, new byte[]{1});
-        s.addJoin("u1", b, d);
+        join(s,"u1", b, d);
         s.approve(other, otherDevice);
 
         assertEquals(sortedOf(a, b), s.deleteAccount("u1").stream().sorted().toList());
@@ -415,12 +478,12 @@ abstract class AccountStoreContract {
         Store s = store();
         String pc = ownedPc(s, "u1", "A");
         String d = device(s, "u1", KEY, "One");
-        Store.JoinRow join = s.addJoin("u1", pc, d).orElseThrow();
+        Store.JoinRow join = join(s,"u1", pc, d).orElseThrow();
         assertEquals(0, s.expire(later(Duration.ofMinutes(9))));
-        assertEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "still pending at 9 minutes");
+        assertEquals(join.requestId(), join(s,"u1", pc, d).orElseThrow().requestId(), "still pending at 9 minutes");
         assertEquals(1, s.expire(later(Duration.ofMinutes(11))));
         assertEquals(0, s.expire(later(Duration.ofMinutes(11))), "nothing more to drop");
-        assertNotEquals(join.requestId(), s.addJoin("u1", pc, d).orElseThrow().requestId(), "a new request");
+        assertNotEquals(join.requestId(), join(s,"u1", pc, d).orElseThrow().requestId(), "a new request");
     }
 
     @Test

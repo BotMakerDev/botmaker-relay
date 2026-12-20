@@ -149,7 +149,9 @@ class RelayMessageTest {
                 "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"Pixel 8\"}",
                 "{\"type\":\"hello-device\",\"v\":1,\"deviceId\":\"" + ID + "\"}",
                 "{\"type\":\"pcs\",\"v\":1}",
-                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\",\"commit\":\"" + KEY + "\"}",
+                "{\"type\":\"join-open\",\"v\":1,\"requestId\":\"" + ID + "\",\"nonce\":\"" + KEY + "\"}",
+                "{\"type\":\"join-reveal\",\"v\":1,\"requestId\":\"" + ID + "\",\"salt\":\"" + KEY + "\"}",
                 "{\"type\":\"approve\",\"v\":1,\"requestId\":\"" + ID + "\",\"sealed\":\"" + KEY + "\"}",
                 "{\"type\":\"refuse\",\"v\":1,\"requestId\":\"" + ID + "\"}",
                 "{\"type\":\"devices\",\"v\":1}",
@@ -166,7 +168,17 @@ class RelayMessageTest {
         for (String json : List.of(
                 "{\"type\":\"auth\",\"v\":1}",
                 "{\"type\":\"hello-device\",\"v\":1,\"deviceId\":\"ABC\"}",
-                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "x\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "x\",\"commit\":\"" + KEY + "\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\",\"commit\":\"" + STAMP + "\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\",\"commit\":\"" + KEY + "=\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\",\"commit\":\"" + KEY + "AA\"}",
+                "{\"type\":\"join-open\",\"v\":1,\"requestId\":\"" + ID + "\"}",
+                "{\"type\":\"join-open\",\"v\":1,\"requestId\":\"" + ID + "\",\"nonce\":\"" + STAMP + "\"}",
+                "{\"type\":\"join-open\",\"v\":1,\"requestId\":\"x\",\"nonce\":\"" + KEY + "\"}",
+                "{\"type\":\"join-reveal\",\"v\":1,\"requestId\":\"" + ID + "\"}",
+                "{\"type\":\"join-reveal\",\"v\":1,\"requestId\":\"" + ID + "\",\"salt\":\"a+b/\"}",
+                "{\"type\":\"join-reveal\",\"v\":1,\"requestId\":\"" + ID + "\",\"salt\":\"" + STAMP + "\"}",
                 "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "=\",\"name\":\"P\"}",
                 "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"a+b/\",\"name\":\"P\"}",
                 "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"\"}",
@@ -189,8 +201,14 @@ class RelayMessageTest {
         assertEquals("{\"type\":\"join-pending\",\"v\":1,\"requestId\":\"r\",\"pcId\":\"p\"}",
                 new RelayMessage.JoinPending("r", "p").json());
         assertEquals("{\"type\":\"join-request\",\"v\":1,\"requestId\":\"r\",\"pcId\":\"p\",\"deviceId\":\"d\","
-                        + "\"deviceName\":\"Pixel\",\"publicKey\":\"AQI\"}",
-                new RelayMessage.JoinRequest("r", "p", "d", "Pixel", new byte[]{1, 2}).json());
+                        + "\"deviceName\":\"Pixel\",\"publicKey\":\"AQI\",\"commit\":\"AwQ\"}",
+                new RelayMessage.JoinRequest("r", "p", "d", "Pixel", new byte[]{1, 2}, new byte[]{3, 4}).json());
+        assertEquals("{\"type\":\"join-nonce\",\"v\":1,\"requestId\":\"r\",\"nonce\":\"" + KEY + "\"}",
+                new RelayMessage.JoinNonce("r", KEY).json());
+        assertEquals("{\"type\":\"join-reveal\",\"v\":1,\"requestId\":\"r\",\"salt\":\"" + KEY + "\"}",
+                new RelayMessage.JoinReveal("r", KEY).json());
+        assertEquals("{\"type\":\"error\",\"v\":1,\"of\":\"join-open\",\"reason\":\"taken\"}",
+                new RelayMessage.AccountError("join-open", "taken").json());
         assertEquals("{\"type\":\"pairing\",\"v\":1,\"pcId\":\"p\",\"sealed\":\"AQI\",\"stamp\":\"" + STAMP + "\"}",
                 new RelayMessage.Pairing("p", new byte[]{1, 2}).json());
         assertEquals("{\"type\":\"join-refused\",\"v\":1,\"pcId\":\"p\"}", new RelayMessage.JoinRefused("p").json());

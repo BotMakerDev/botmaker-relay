@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -162,6 +163,31 @@ class PostgresStoreTest extends AccountStoreContract {
     }
 
     @Test
+    void schemaV3DropsJoinRequestsWithoutACommitAndKeepsTheRest() throws SQLException {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        assertTrue(store.claimPc(pc, "u1", "Desk"));
+        String device = store.addDevice("u1", new byte[]{1}, "Phone").orElseThrow();
+        String old = Ids.joinId();
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            // The table as schema v2 left it, with one request asked before commit then reveal.
+            s.execute("alter table pilot.join_requests drop column commitment, drop column opener, "
+                    + "drop column revealed");
+            s.execute("insert into pilot.join_requests (id, pc_id, device_id) values ('" + old + "', '" + pc
+                    + "', '" + device + "')");
+        }
+        PostgresStore upgraded = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword());
+        assertTrue(upgraded.joinOf("u1", old).isEmpty(), "no commit: it cannot be answered, so it went");
+        byte[] commit = new byte[32];
+        commit[5] = 7;
+        String id = upgraded.addJoin("u1", pc, device, commit).orElseThrow().requestId();
+        PostgresStore again = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword());
+        assertArrayEquals(commit, again.joinOf("u1", id).orElseThrow().commit(), "applied again: the row stays");
+    }
+
+    @Test
     void deletingAPcDeletesItsApprovalsAndJoins() throws SQLException {
         String pc = Ids.pcId();
         store.addPc(pc, Ids.hash("x"));
@@ -169,7 +195,7 @@ class PostgresStoreTest extends AccountStoreContract {
         String device = store.addDevice("u1", new byte[]{1}, "Phone").orElseThrow();
         store.approve(pc, device);
         store.putSealed(pc, device, new byte[]{7});
-        store.addJoin("u1", pc, device);
+        store.addJoin("u1", pc, device, new byte[32]);
         try (Connection c = connect(); Statement s = c.createStatement()) {
             s.execute("delete from pilot.pcs where pc_id = '" + pc + "'");
             for (String table : List.of("device_approvals", "sealed_pairings", "join_requests")) {

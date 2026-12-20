@@ -125,7 +125,19 @@ public final class MemoryStore implements Store {
     private record Device(String uid, String name, byte[] publicKey, Instant created, Instant lastSeen) {
     }
 
-    private record Join(String requestId, String pcId, String deviceId, Instant created) {
+    private record Join(String requestId, String pcId, String deviceId, byte[] commit, String opener, boolean revealed,
+                        Instant created) {
+        Join withCommit(byte[] newCommit) {
+            return new Join(requestId, pcId, deviceId, newCommit, opener, revealed, created);
+        }
+
+        Join openedBy(String by) {
+            return new Join(requestId, pcId, deviceId, commit, by, revealed, created);
+        }
+
+        Join asRevealed() {
+            return new Join(requestId, pcId, deviceId, commit, opener, true, created);
+        }
     }
 
     private record Sealed(byte[] blob, Instant created) {
@@ -252,37 +264,74 @@ public final class MemoryStore implements Store {
     }
 
     @Override
-    public synchronized Optional<JoinRow> addJoin(String uid, String pcId, String deviceId) {
+    public synchronized Optional<JoinRow> addJoin(String uid, String pcId, String deviceId, byte[] commit) {
         Device device = devices.get(deviceId);
         if (device == null || !device.uid().equals(uid) || !uid.equals(owners.get(pcId))) return Optional.empty();
         Instant live = clock.instant().minus(JOIN_TTL);
         List<Join> pending = joins.values().stream().filter(j -> j.created().isAfter(live)).toList();
         for (Join j : pending) {
-            if (j.pcId().equals(pcId) && j.deviceId().equals(deviceId)) return Optional.of(row(j, device));
+            if (j.pcId().equals(pcId) && j.deviceId().equals(deviceId)) {
+                Join kept = j.opener() == null ? j.withCommit(commit.clone()) : j;
+                joins.put(kept.requestId(), kept);
+                return Optional.of(row(kept, device));
+            }
         }
         if (pending.stream().filter(j -> j.pcId().equals(pcId)).count() >= MAX_JOINS_PER_PC) return Optional.empty();
         if (pending.stream().filter(j -> devices.get(j.deviceId()).uid().equals(uid)).count()
                 >= MAX_JOINS_PER_ACCOUNT) {
             return Optional.empty();
         }
-        Join join = new Join(Ids.joinId(), pcId, deviceId, clock.instant());
+        Join join = new Join(Ids.joinId(), pcId, deviceId, commit.clone(), null, false, clock.instant());
         joins.put(join.requestId(), join);
         return Optional.of(row(join, device));
     }
 
     private static JoinRow row(Join j, Device device) {
         return new JoinRow(j.requestId(), j.pcId(), j.deviceId(), device.name(), device.publicKey().clone(),
-                j.created());
+                j.commit().clone(), j.opener(), j.revealed(), j.created());
+    }
+
+    /** The PC's live join request {@code requestId}, or null. */
+    private Join liveJoin(String pcId, String requestId) {
+        Join join = joins.get(requestId);
+        if (join == null || !join.pcId().equals(pcId) || !join.created().isAfter(clock.instant().minus(JOIN_TTL))) {
+            return null;
+        }
+        return join;
     }
 
     @Override
-    public synchronized Optional<String> answerJoin(String pcId, String requestId, boolean approved) {
-        Join join = joins.get(requestId);
-        if (join == null || !join.pcId().equals(pcId) || !join.created().isAfter(clock.instant().minus(JOIN_TTL))) {
+    public synchronized boolean openJoin(String pcId, String requestId, String opener) {
+        Join join = liveJoin(pcId, requestId);
+        if (join == null || join.opener() != null) return false;
+        joins.put(requestId, join.openedBy(opener));
+        return true;
+    }
+
+    @Override
+    public synchronized Optional<String> revealJoin(String pcId, String requestId, String deviceId) {
+        Join join = liveJoin(pcId, requestId);
+        if (join == null || !join.deviceId().equals(deviceId) || join.opener() == null || join.revealed()) {
             return Optional.empty();
         }
+        joins.put(requestId, join.asRevealed());
+        return Optional.of(join.opener());
+    }
+
+    @Override
+    public synchronized Optional<String> answerJoin(String pcId, String requestId, String opener, boolean approved) {
+        Join join = liveJoin(pcId, requestId);
+        if (join == null || !opener.equals(join.opener()) || approved && !join.revealed()) return Optional.empty();
         joins.remove(requestId);
         if (approved) approve(pcId, join.deviceId());
+        return Optional.of(join.deviceId());
+    }
+
+    @Override
+    public synchronized Optional<String> dropOpenedJoin(String pcId, String requestId, String opener) {
+        Join join = liveJoin(pcId, requestId);
+        if (join == null || !opener.equals(join.opener())) return Optional.empty();
+        joins.remove(requestId);
         return Optional.of(join.deviceId());
     }
 
