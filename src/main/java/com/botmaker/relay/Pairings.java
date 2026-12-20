@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -28,6 +29,10 @@ import java.util.regex.Pattern;
  * Who is connected to whom. Each {@code pcId} has at most one {@link PcLink} (its control socket) and up to
  * {@link #MAX_PHONES} {@link PhoneSocket}s; each phone gets a {@code connId} (128 random bits) and is held until the PC
  * opens the {@link DataSocket} for it, or {@link Timing#dataWait} passes.
+ *
+ * <p>It also holds the bandwidth caps: each {@link DataSocket} has its own bucket for what the PC sends to its phone,
+ * and one shared bucket covers them all. A phone arriving while the shared one carried 90 % of its cap over the
+ * last two seconds is told {@code busy}; pairs that exist are never cut.
  *
  * <p>Every change to who is paired happens under this object's lock; sending and closing happen after it is
  * released, since a close can call back into here from another socket's thread.
@@ -56,12 +61,31 @@ final class Pairings implements AutoCloseable {
         static final Timing DEFAULT = new Timing(Duration.ofSeconds(10), Duration.ofSeconds(120), Duration.ofHours(1));
     }
 
+    /**
+     * The bandwidth caps, in bytes a second, on what PCs send to phones.
+     *
+     * @param socketBytesPerSecond each data socket's own cap ({@link #SOCKET}, 3 Mbit/s)
+     * @param totalBytesPerSecond  all data sockets together
+     */
+    record Caps(long socketBytesPerSecond, long totalBytesPerSecond) {
+        static final long SOCKET = 375_000;
+
+        /** The default per-socket cap and a total of {@code totalMbit} Mbit/s. */
+        static Caps of(int totalMbit) {
+            return new Caps(SOCKET, totalMbit * 125_000L);
+        }
+    }
+
     private final Store store;
     private final Clock clock;
     private final Timing timing;
+    private final Caps caps;
     private final String trustedProxy;
     private final RateLimiter phoneLimiter;
     private final ScheduledExecutorService timer;
+    // The delays are real waits, so the throttles run on the system clock, not the injected one tests move by hand.
+    private final Throttle total;
+    private final ScheduledExecutorService pacer;
 
     // Guarded by this.
     private final Map<String, PcLink> links = new HashMap<>();
@@ -69,12 +93,19 @@ final class Pairings implements AutoCloseable {
     private final Map<String, Strikes> strikes = new HashMap<>();
     private Instant nextStrikeSweep = Instant.MIN;
 
-    Pairings(Store store, Clock clock, Timing timing, String trustedProxy) {
+    Pairings(Store store, Clock clock, Timing timing, Caps caps, String trustedProxy) {
         this.store = store;
         this.clock = clock;
         this.timing = timing;
+        this.caps = caps;
         this.trustedProxy = trustedProxy;
         this.phoneLimiter = new RateLimiter(PHONES_PER_MINUTE, Duration.ofMinutes(1), clock);
+        this.total = new Throttle(caps.totalBytesPerSecond(), Clock.systemUTC());
+        this.pacer = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "relay-pacer");
+            thread.setDaemon(true);
+            return thread;
+        });
         this.timer = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-pairings");
             thread.setDaemon(true);
@@ -197,7 +228,7 @@ final class Pairings implements AutoCloseable {
         boolean busy = false;
         synchronized (this) {
             link = links.get(phone.pcId);
-            if (link != null && link.phones.size() >= MAX_PHONES) {
+            if (link != null && (link.phones.size() >= MAX_PHONES || total.saturated())) {
                 busy = true;
             } else if (link != null) {
                 phone.connId = Ids.pcId();
@@ -292,6 +323,30 @@ final class Pairings implements AutoCloseable {
         for (PipeEnd end : ends) end.close(StatusCode.NORMAL, reason);
     }
 
+    // --- bandwidth ---
+
+    /** A new data socket's own bucket. */
+    Throttle socketThrottle() {
+        return new Throttle(caps.socketBytesPerSecond(), Clock.systemUTC());
+    }
+
+    /** Charges {@code bytes} to the total cap; answers how long they must wait. */
+    long chargeTotal(int bytes) {
+        return total.delayNanos(bytes);
+    }
+
+    /**
+     * Runs {@code task} after {@code nanos} on the pacer thread, so no Jetty thread sleeps. If the relay is already
+     * stopping, runs it now: the socket is going away anyway.
+     */
+    void later(Runnable task, long nanos) {
+        try {
+            pacer.schedule(task, nanos, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException stopped) {
+            task.run();
+        }
+    }
+
     // --- refusals ---
 
     /**
@@ -365,5 +420,6 @@ final class Pairings implements AutoCloseable {
     @Override
     public void close() {
         timer.shutdownNow();
+        pacer.shutdownNow();
     }
 }

@@ -42,6 +42,7 @@ public final class RelayServer implements AutoCloseable {
     private final Store store;
     private final Clock clock;
     private final Pairings.Timing timing;
+    private final Pairings.Caps caps;
     private final RegisterHandler register;
     private Server server;
     private ServerConnector connector;
@@ -61,10 +62,16 @@ public final class RelayServer implements AutoCloseable {
      * socket timings.
      */
     RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing) {
+        this(config, store, clock, timing, Pairings.Caps.of(config.totalMbit()));
+    }
+
+    /** As above, with the bandwidth caps given too (tests use small ones). */
+    RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing, Pairings.Caps caps) {
         this.config = config;
         this.store = store;
         this.clock = clock;
         this.timing = timing;
+        this.caps = caps;
         this.register = new RegisterHandler(store, config.trustedProxy(), clock);
     }
 
@@ -76,7 +83,7 @@ public final class RelayServer implements AutoCloseable {
         bound.setHost(HOST);
         bound.setPort(config.port());
         built.addConnector(bound);
-        Pairings made = new Pairings(store, clock, timing, config.trustedProxy());
+        Pairings made = new Pairings(store, clock, timing, caps, config.trustedProxy());
         WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, made::configure);
         sockets.setHandler(new Router());
         built.setHandler(sockets);

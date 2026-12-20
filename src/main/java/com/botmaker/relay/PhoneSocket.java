@@ -47,7 +47,7 @@ public final class PhoneSocket extends PipeEnd {
     }
 
     @Override
-    public void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+    void handleBinary(ByteBuffer payload, Callback callback) {
         synchronized (this) {
             if (early != null) {
                 byte[] copy = new byte[payload.remaining()];
@@ -57,11 +57,11 @@ public final class PhoneSocket extends PipeEnd {
                 return;
             }
         }
-        super.onWebSocketBinary(payload, callback);
+        super.handleBinary(payload, callback);
     }
 
     @Override
-    public void onWebSocketText(String message) {
+    void handleText(String message) {
         synchronized (this) {
             if (early != null) {
                 if (isHello(message) && firstHello()) {
@@ -70,7 +70,7 @@ public final class PhoneSocket extends PipeEnd {
                 return;
             }
         }
-        super.onWebSocketText(message);
+        super.handleText(message);
     }
 
     /** The PC's data socket is open: sends what was held, in order, then lets frames through. */

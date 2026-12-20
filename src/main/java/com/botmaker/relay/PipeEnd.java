@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * the end's key salt; a second one closes the end), every other text stays here. Closing either end closes the other ({@link Pairings}).
  * Public, like its two kinds, because Jetty calls the listener methods.
  */
-public abstract sealed class PipeEnd implements Session.Listener.AutoDemanding permits PhoneSocket, DataSocket {
+public abstract sealed class PipeEnd implements Session.Listener permits PhoneSocket, DataSocket {
 
     protected final Pairings pairings;
     final String pcId;
@@ -36,22 +36,65 @@ public abstract sealed class PipeEnd implements Session.Listener.AutoDemanding p
     public final void onWebSocketOpen(Session opened) {
         session = opened;
         opened();
+        opened.demand();
+    }
+
+    // Demand is explicit, not automatic: an auto-demanding listener is read from again as soon as its method returns,
+    // whether or not the callback completed, so nothing would hold the sender back. Here the next event comes only
+    // once the frame is dealt with: the peer took it and its bandwidth delay passed.
+    @Override
+    public final void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+        handleBinary(payload, Callback.from(() -> {
+            callback.succeed();
+            demand();
+        }, callback::fail));
     }
 
     @Override
-    public void onWebSocketBinary(ByteBuffer payload, Callback callback) {
+    public final void onWebSocketText(String message) {
+        try {
+            handleText(message);
+        } finally {
+            demand();
+        }
+    }
+
+    private void demand() {
+        Session open = session;
+        if (open != null) open.demand();
+    }
+
+    /** A binary frame arrived: forwards it; completes {@code callback} when the next frame may be read. */
+    void handleBinary(ByteBuffer payload, Callback callback) {
         PipeEnd to = peer;
         if (to == null) {
             callback.succeed();
             return;
         }
-        // The frame is read from the socket again only once the peer took it: a slow peer slows the sender.
-        // A failed send means the peer is closing, which closes this end too; the frame is dropped quietly.
-        to.sendBinary(payload, Callback.from(callback::succeed, failure -> callback.succeed()));
+        // A slow peer, or a sender over its cap, slows the sender. A failed send means the peer is closing, which
+        // closes this end too; the frame is dropped quietly.
+        long start = System.nanoTime();
+        long delay = pace(payload.remaining());
+        to.sendBinary(payload, Callback.from(() -> {
+            long left = delay - (System.nanoTime() - start);
+            if (left > 0) {
+                pairings.later(callback::succeed, left);
+            } else {
+                callback.succeed();
+            }
+        }, failure -> callback.succeed()));
     }
 
-    @Override
-    public void onWebSocketText(String message) {
+    /**
+     * Charges a frame of {@code bytes} that this end received to its bandwidth caps and answers how long the next
+     * frame must wait, in nanoseconds. No cap by default.
+     */
+    long pace(int bytes) {
+        return 0;
+    }
+
+    /** A text frame arrived: a hello crosses, anything else stays here. */
+    void handleText(String message) {
         if (isHello(message) && firstHello()) {
             PipeEnd to = peer;
             if (to != null) to.sendText(message);

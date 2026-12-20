@@ -78,10 +78,14 @@ class PairingsTest {
     }
 
     private void startRelay(Store using, Pairings.Timing timing) throws Exception {
+        startRelay(using, timing, Pairings.Caps.of(150));
+    }
+
+    private void startRelay(Store using, Pairings.Timing timing, Pairings.Caps caps) throws Exception {
         if (server != null) server.close();
         store = using;
         server = new RelayServer(new RelayConfig(0, "u", "u", Path.of("/p"), null, 150, "127.0.0.1"), store, clock,
-                timing);
+                timing, caps);
         server.start();
     }
 
@@ -217,6 +221,65 @@ class PairingsTest {
             assertEquals(BUSY, next.nextText());
             assertTrue(System.nanoTime() < deadline, "no slot came free");
         }
+    }
+
+    @Test
+    void pcFasterThanCapIsSlowed() throws Exception {
+        long cap = 250_000;
+        startRelay(store, TEST_TIMING, new Pairings.Caps(cap, 150 * 125_000L));
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+
+        // The PC pushes all of it at once: 61 frames of 16 KiB, about 1 MB.
+        int frames = 61;
+        int frameSize = 16 * 1024;
+        byte[] frame = bytes(frameSize);
+        for (int i = 0; i < frames; i++) data.binary(frame);
+
+        long[] at = new long[frames];
+        for (int i = 0; i < frames; i++) {
+            assertArrayEquals(frame, phone.nextBinary());
+            at[i] = System.nanoTime();
+        }
+
+        // Leave out the burst: measure from the first frame that arrives a second after the first one.
+        int from = 0;
+        while (at[from] - at[0] < TimeUnit.SECONDS.toNanos(1)) from++;
+        double seconds = (at[frames - 1] - at[from]) / 1e9;
+        assertTrue(seconds > 1, "measured over " + seconds + " s: too short to say");
+        double rate = (frames - 1 - from) * (double) frameSize / seconds;
+        assertTrue(rate > cap * 0.8 && rate < cap * 1.2, "the phone got " + (long) rate + " B/s, cap " + cap);
+
+        // The cap is one way: the phone's frames are not held back.
+        byte[] input = bytes(200_000);
+        phone.binary(input);
+        assertArrayEquals(input, data.nextBinary());
+    }
+
+    @Test
+    void totalCapAnswersBusy() throws Exception {
+        startRelay(store, TEST_TIMING, new Pairings.Caps(Pairings.Caps.SOCKET, 125_000));   // 1 Mbit/s in all
+        Peer control = control(pcId, secret);
+        Peer phone = phone(pcId, null);
+        Peer data = data(pcId, secret, incoming(control));
+        Peer other = phone(pcId, null);
+        incoming(control);                               // another pair, not yet saturated: admitted
+
+        byte[] saturating = bytes(300_000);               // over 90 % of two seconds of 125 kB/s
+        data.binary(saturating);
+        assertArrayEquals(saturating, phone.nextBinary());
+
+        Peer late = phone(pcId, null);
+        assertEquals(BUSY, late.nextText());
+        late.awaitClose();
+
+        // The pairs that were there are not cut, and the held-back PC frame still arrives.
+        byte[] after = bytes(100);
+        data.binary(after);
+        assertArrayEquals(after, phone.nextBinary());
+        assertEquals(1, phone.closed.getCount(), "the paired phone was closed");
+        assertEquals(1, other.closed.getCount(), "the waiting phone was closed");
     }
 
     @Test
