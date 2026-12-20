@@ -161,6 +161,13 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
         if (open != null) open.sendText(message, Callback.NOOP);
     }
 
+    /** Sends {@code message}; {@code callback} hears when it left the socket, or that it could not. */
+    void sendText(String message, Callback callback) {
+        Session open = session;
+        if (open == null) callback.fail(new IllegalStateException("not open"));
+        else open.sendText(message, callback);
+    }
+
     /** Sends {@code message}, then closes. */
     void sendThenClose(String message, int status, String reason) {
         Session open = session;

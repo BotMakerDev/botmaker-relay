@@ -484,7 +484,9 @@ class PairingsTest {
         MemoryStore memory = new MemoryStore(clock);
         Store counting = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
                 (proxy, method, args) -> {
-                    if (method.getName().equals("seen") && pcId.equals(args[0])) seen.countDown();
+                    if (method.getName().equals("seenAll") && ((java.util.Collection<?>) args[0]).contains(pcId)) {
+                        seen.countDown();
+                    }
                     return method.invoke(memory, args);
                 });
         startRelay(counting, new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120),
@@ -522,14 +524,15 @@ class PairingsTest {
     @Test
     void registerPushIsValidated() throws Exception {
         Pair paired = pairedPhone();
-        paired.phone.text(registerPush("   "));
-        paired.phone.text(registerPush("x".repeat(4097)));
-        paired.phone.text(registerPush("y".repeat(4096)));
-        for (int i = 0; i < 12; i++) paired.phone.text(registerPush("tok-" + i));
-        paired.phone.text(registerPush("tok-0"));
-        paired.phone.binary(bytes(8));
-        paired.data.nextBinary();
-        server.pairings().flushStore();
+        // One at a time, each answer awaited (as a client does), so the PC's share of the store queue is no limit.
+        java.util.Map<String, Integer> answers = new java.util.HashMap<>();
+        List<String> tokens = new ArrayList<>(List.of("   ", "x".repeat(4097), "y".repeat(4096)));
+        for (int i = 0; i < 12; i++) tokens.add("tok-" + i);
+        tokens.add("tok-0");
+        for (String token : tokens) {
+            paired.phone.text(registerPush(token));
+            answers.merge(paired.phone.nextText(), 1, Integer::sum);
+        }
 
         List<String> targets = store.pushTargets(pcId);
         assertEquals(10, targets.size(), "at most 10 per PC: " + targets);
@@ -539,8 +542,6 @@ class PairingsTest {
         assertTrue(!targets.contains("   ") && !targets.contains("x".repeat(4097)));
 
         // Every register is answered: 2 invalid and 3 past the cap refused, 11 held (tok-0 twice).
-        java.util.Map<String, Integer> answers = new java.util.HashMap<>();
-        for (int i = 0; i < 16; i++) answers.merge(paired.phone.nextText(), 1, Integer::sum);
         assertEquals(java.util.Map.of(ACK_REGISTER, 11, NACK_REGISTER, 5), answers);
     }
 
@@ -637,6 +638,68 @@ class PairingsTest {
         paired.phone.text(new RelayMessage.UnregisterPush("tok-a").json());
         assertEquals(ACK_UNREGISTER, paired.phone.nextText(), "the retry, once there is room");
         assertTrue(!store.pushTargets(pcId).contains("tok-a"));
+    }
+
+    @Test
+    void onePcPastItsShareOfTheStoreIsNackedAndAPcOnTheSameStripeIsNot() throws Exception {
+        var gate = new java.util.concurrent.atomic.AtomicReference<CountDownLatch>();
+        startRelay(gated(gate), TEST_TIMING);
+        store.addPc(pcId, Ids.hash(secret));
+        String otherPc;
+        do {
+            otherPc = Ids.pcId();               // one whose changes queue on the same store thread
+        } while (Math.floorMod(otherPc.hashCode(), Pairings.STORE_STRIPES)
+                != Math.floorMod(pcId.hashCode(), Pairings.STORE_STRIPES));
+        String otherSecret = Ids.secret();
+        store.addPc(otherPc, Ids.hash(otherSecret));
+        Pair flooding = pairedPhone();
+        Pair quiet = pairedPhone(otherPc, otherSecret);
+
+        CountDownLatch stuck = new CountDownLatch(1);
+        gate.set(stuck);
+        for (int i = 0; i < Pairings.STORE_PER_PC; i++) flooding.phone.text(registerPush("flood-" + i));
+        flooding.phone.text(registerPush("one-too-many"));
+        assertEquals(NACK_REGISTER, flooding.phone.nextText(), "past its share: that PC is refused");
+        quiet.phone.text(registerPush("quiet"));
+        Thread.sleep(100);
+        assertEquals(null, quiet.phone.got.peek(), "the other PC's change is queued, not refused");
+
+        gate.set(null);
+        stuck.countDown();
+        assertEquals(ACK_REGISTER, quiet.phone.nextText());
+        for (int i = 0; i < Pairings.STORE_PER_PC; i++) assertEquals(ACK_REGISTER, flooding.phone.nextText());
+        server.pairings().flushStore();
+        assertEquals(0, server.pairings().storeQueued(), "no count is left behind");
+        assertEquals(List.of("quiet"), store.pushTargets(otherPc));
+        assertTrue(!store.pushTargets(pcId).contains("one-too-many"));
+    }
+
+    @Test
+    void theHourlySeenSweepIsOneStatementOffThePushThreads() throws Exception {
+        MemoryStore memory = new MemoryStore(clock);
+        CountDownLatch stuck = new CountDownLatch(1);
+        Store blockedPush = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("addPushTarget") && args.length == 3) stuck.await(10, TimeUnit.SECONDS);
+                    return method.invoke(memory, args);
+                });
+        startRelay(blockedPush, TEST_TIMING);
+        String otherPc = Ids.pcId();
+        String otherSecret = Ids.secret();
+        store.addPc(pcId, Ids.hash(secret));
+        store.addPc(otherPc, Ids.hash(otherSecret));
+        Pair paired = pairedPhone();
+        control(otherPc, otherSecret);
+        server.pairings().flushSeen();
+        paired.phone.text(registerPush("holds-the-push-thread"));
+        Thread.sleep(100);
+
+        int before = memory.sweeps();
+        server.pairings().sweepSeen();
+        server.pairings().flushSeen();        // done while the push thread is still stuck
+        assertEquals(before + 1, memory.sweeps(), "both connected PCs in one statement");
+        stuck.countDown();
+        assertEquals(ACK_REGISTER, paired.phone.nextText());
     }
 
     @Test

@@ -57,6 +57,18 @@ final class Pairings implements AutoCloseable {
      * register and unregister of a token apply in the order sent. As many as the database connections.
      */
     static final int STORE_STRIPES = 4;
+    /**
+     * A PC's push changes queued or running at once, at most; past it that PC only is answered {@code push-nack},
+     * so one PC cannot fill a store thread's queue shared with other PCs.
+     */
+    static final int STORE_PER_PC = 4;
+    /** {@code seen} calls waiting (a PC's connect, the hourly sweep), at most; past it one is skipped and logged. */
+    static final int SEEN_QUEUE = 64;
+    /**
+     * Relay answers ({@code push-ack}, {@code push-nack}) a socket has not yet taken off the wire, at most; past it
+     * the socket is closed (it reconnects), so a client that never reads cannot pile them up. Never blocks.
+     */
+    static final int MAX_UNSENT_ANSWERS = 16;
     static final int PHONES_PER_MINUTE = 30;
     static final int MAX_PUSH_TARGETS = 10;
     static final int MAX_PUSH_TOKEN = 4096;
@@ -96,8 +108,8 @@ final class Pairings implements AutoCloseable {
      *
      * @param socketBytesPerSecond each data socket's own cap ({@link #SOCKET}, 3 Mbit/s)
      * @param totalBytesPerSecond  all data sockets together
-     * @param storeQueue           database calls waiting on each store thread, at most ({@link #STORE_QUEUE}); past
-     *                             it a push change is answered {@code push-nack} and {@code seen} is skipped
+     * @param storeQueue           push changes waiting on each store thread, at most ({@link #STORE_QUEUE}); past
+     *                             it a push change is answered {@code push-nack}
      */
     record Caps(long socketBytesPerSecond, long totalBytesPerSecond, int storeQueue) {
         static final long SOCKET = 375_000;
@@ -125,11 +137,16 @@ final class Pairings implements AutoCloseable {
     private final Throttle total;
     private final ScheduledExecutorService pacer;
     /**
-     * The database calls sockets ask for (seen, register, unregister and forget push), off the socket threads: a
-     * bounded queue per store thread, so a flood waits there or is refused, never holds Jetty threads, and never opens
-     * more connections than the store has.
+     * The push changes sockets ask for (register, unregister and forget push), off the socket threads: a bounded
+     * queue per store thread, so a flood waits there or is refused, never holds Jetty threads, and never opens more
+     * connections than the store has.
      */
     private final StripedWork storeWork;
+    /** Push changes queued or running per PC (absent at zero), at most {@link #STORE_PER_PC}. */
+    private final java.util.concurrent.ConcurrentHashMap<String, Integer> storePerPc =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** The {@code seen} calls: on their own thread, batched hourly into one statement. */
+    private final ThreadPoolExecutor seenWork;
 
     // Guarded by this.
     private final Map<String, PcLink> links = new HashMap<>();
@@ -157,6 +174,12 @@ final class Pairings implements AutoCloseable {
             return thread;
         });
         this.storeWork = new StripedWork(STORE_STRIPES, caps.storeQueue(), "relay-store");
+        this.seenWork = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(SEEN_QUEUE),
+                task -> {
+                    Thread thread = new Thread(task, "relay-seen");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         long every = timing.seenEvery().toMillis();
         timer.scheduleAtFixedRate(this::tick, every, every, TimeUnit.MILLISECONDS);
     }
@@ -229,7 +252,7 @@ final class Pairings implements AutoCloseable {
             old = links.put(link.pcId, link);
             orphans = old == null ? List.of() : release(old);
         }
-        seen(link.pcId);
+        seen(List.of(link.pcId));
         RelayServer.log("pc-connected", Map.of("pcId", link.pcId, "replaced", old != null));
         if (old != null) old.sendThenClose(new RelayMessage.Replaced(), StatusCode.NORMAL, "Replaced");
         closeAll(orphans, "The PC reconnected");
@@ -276,7 +299,7 @@ final class Pairings implements AutoCloseable {
     /** The PC reset its token: every push registration of this PC goes. */
     void forgetPush(PcLink link) {
         String pcId = link.pcId;
-        push(pcId, "forget-push", link::send, () -> {
+        push(pcId, "forget-push", link::answer, () -> {
             store.removePushTargets(pcId);
             RelayServer.log("push-forgotten", Map.of("pcId", pcId));
             return true;
@@ -290,10 +313,10 @@ final class Pairings implements AutoCloseable {
     void registerPush(PhoneSocket phone, String token) {
         String pcId = phone.pcId;
         if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) {
-            phone.send(new RelayMessage.PushNack("register-push"));
+            phone.answer(new RelayMessage.PushNack("register-push"));
             return;
         }
-        push(pcId, "register-push", phone::send, () -> {
+        push(pcId, "register-push", phone::answer, () -> {
             if (!store.addPushTarget(pcId, token, MAX_PUSH_TARGETS)) {
                 RelayServer.log("push-register-refused", Map.of("pcId", pcId, "reason", "too many targets"));
                 return false;
@@ -307,10 +330,10 @@ final class Pairings implements AutoCloseable {
     void unregisterPush(PhoneSocket phone, String token) {
         String pcId = phone.pcId;
         if (token.isBlank() || token.length() > MAX_PUSH_TOKEN) {
-            phone.send(new RelayMessage.PushNack("unregister-push"));
+            phone.answer(new RelayMessage.PushNack("unregister-push"));
             return;
         }
-        push(pcId, "unregister-push", phone::send, () -> {
+        push(pcId, "unregister-push", phone::answer, () -> {
             store.removePushTarget(pcId, token);
             RelayServer.log("push-unregistered", Map.of("pcId", pcId));
             return true;
@@ -320,6 +343,13 @@ final class Pairings implements AutoCloseable {
     /** Runs {@code change} on {@code pcId}'s store thread and answers {@code push-ack} or {@code push-nack}. */
     private void push(String pcId, String of, java.util.function.Consumer<RelayMessage> answer,
                       java.util.function.BooleanSupplier change) {
+        // Fairness: a PC holds at most STORE_PER_PC of its stripe's places, so it cannot fill one shared with others.
+        if (storePerPc.merge(pcId, 1, Integer::sum) > STORE_PER_PC) {
+            storeDone(pcId);
+            RelayServer.log(of + "-refused", Map.of("pcId", pcId, "reason", "too many queued for this PC"));
+            answer.accept(new RelayMessage.PushNack(of));
+            return;
+        }
         boolean queued = storeWork.submit(pcId, () -> {
             boolean done;
             try {
@@ -327,13 +357,26 @@ final class Pairings implements AutoCloseable {
             } catch (RuntimeException e) {
                 RelayServer.log(of + "-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
                 done = false;
+            } finally {
+                storeDone(pcId);
             }
             answer.accept(done ? new RelayMessage.PushAck(of) : new RelayMessage.PushNack(of));
         });
         if (!queued) {
+            storeDone(pcId);
             RelayServer.log(of + "-refused", Map.of("pcId", pcId, "reason", "store queue full"));
             answer.accept(new RelayMessage.PushNack(of));
         }
+    }
+
+    /** One of the PC's queued store calls ended; the count goes when it reaches zero. */
+    private void storeDone(String pcId) {
+        storePerPc.computeIfPresent(pcId, (id, n) -> n == 1 ? null : n - 1);
+    }
+
+    /** How many store calls are queued or running, in all; for tests (0 once idle: no count is left behind). */
+    int storeQueued() {
+        return storePerPc.values().stream().mapToInt(Integer::intValue).sum();
     }
 
     /** Waits until every store call asked for before this one has run; for tests. */
@@ -551,26 +594,45 @@ final class Pairings implements AutoCloseable {
 
     // --- timers ---
 
-    /** Marks every connected PC seen. */
+    /** Marks every connected PC seen, in one statement. */
     private void tick() {
         List<String> connected;
         synchronized (this) {
             connected = new ArrayList<>(links.keySet());
         }
-        connected.forEach(this::seen);
+        seen(connected);
     }
 
-    /** On the store thread, so a slow database delays neither a socket nor the timer's deadlines. */
-    private void seen(String pcId) {
-        boolean queued = storeWork.submit(pcId, () -> {
-            try {
-                store.seen(pcId);
-            } catch (RuntimeException e) {
-                RelayServer.log("seen-failed", Map.of("pcId", pcId, "error", e.getClass().getSimpleName()));
-            }
-        });
-        // Skipped only: the PC is marked seen again within the hour, long before the 90-day cleanup.
-        if (!queued) RelayServer.log("seen-skipped", Map.of("pcId", pcId, "reason", "store queue full"));
+    /**
+     * On the seen thread, never the push stripes, so a slow database delays neither a socket, nor the timer's
+     * deadlines, nor a push change.
+     */
+    private void seen(List<String> pcIds) {
+        if (pcIds.isEmpty()) return;
+        try {
+            seenWork.execute(() -> {
+                try {
+                    store.seenAll(pcIds);
+                } catch (RuntimeException e) {
+                    RelayServer.log("seen-failed", Map.of("pcs", pcIds.size(), "error", e.getClass().getSimpleName()));
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            // Skipped only: the PC is marked seen again within the hour, long before the 90-day cleanup.
+            RelayServer.log("seen-skipped", Map.of("pcs", pcIds.size(), "reason", "seen queue full"));
+        }
+    }
+
+    /** Waits until every seen call asked for before this one has run; for tests. */
+    void flushSeen() throws InterruptedException {
+        CountDownLatch done = new CountDownLatch(1);
+        seenWork.execute(done::countDown);
+        if (!done.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("the seen thread is stuck");
+    }
+
+    /** Runs the hourly sweep now; for tests. */
+    void sweepSeen() {
+        tick();
     }
 
     @Override
@@ -578,5 +640,6 @@ final class Pairings implements AutoCloseable {
         timer.shutdownNow();
         pacer.shutdownNow();
         storeWork.close();
+        seenWork.shutdownNow();
     }
 }

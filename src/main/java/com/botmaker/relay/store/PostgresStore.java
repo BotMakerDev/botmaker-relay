@@ -85,6 +85,18 @@ public final class PostgresStore implements Store {
     }
 
     @Override
+    public void seenAll(java.util.Collection<String> pcIds) {
+        if (pcIds.isEmpty()) return;
+        try (Slot slot = slot(); Connection c = connect();
+             PreparedStatement q = c.prepareStatement("update pilot.pcs set last_seen = now() where pc_id = any (?)")) {
+            q.setArray(1, c.createArrayOf("text", pcIds.toArray()));
+            q.executeUpdate();
+        } catch (SQLException e) {
+            throw new StoreException("Cannot write to the database", e);
+        }
+    }
+
+    @Override
     public void addPushTarget(String pcId, String fcmToken) {
         update("insert into pilot.push_targets (pc_id, fcm_token) values (?, ?) on conflict do nothing",
                 pcId, fcmToken);

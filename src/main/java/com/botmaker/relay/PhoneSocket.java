@@ -34,9 +34,17 @@ public final class PhoneSocket extends PipeEnd {
     /** True once the PC confirmed this phone ({@code paired} was sent to it); only then is a push token accepted. */
     volatile boolean paired;
 
-    /** Sends a relay message to the phone, in clear (it is the relay's own, like {@code paired}). */
-    void send(RelayMessage message) {
-        sendText(message.json());
+    /** The relay's answers to this phone's push changes not yet sent. */
+    private final Answers answers = new Answers(Pairings.MAX_UNSENT_ANSWERS);
+
+    /**
+     * Sends a relay answer to the phone, in clear (it is the relay's own, like {@code paired}). A phone that lets
+     * {@link Pairings#MAX_UNSENT_ANSWERS} pile up unread is closed with 1013; the app reconnects.
+     */
+    void answer(RelayMessage message) {
+        if (!answers.send(message.json(), this::sendText)) {
+            close(StatusCode.TRY_AGAIN_LATER, "Too many unread answers");
+        }
     }
 
     /** The frames held until {@link #attach}: {@code String} for a hello, {@code byte[]} for ciphertext; then null. */

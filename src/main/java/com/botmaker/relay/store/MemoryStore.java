@@ -46,6 +46,20 @@ public final class MemoryStore implements Store {
         pcs.computeIfPresent(pcId, (id, pc) -> new Pc(pc.secretHash(), clock.instant()));
     }
 
+    /** Counts the batched sweeps, for tests. */
+    private int sweeps;
+
+    @Override
+    public synchronized void seenAll(java.util.Collection<String> pcIds) {
+        sweeps++;
+        for (String pcId : pcIds) seen(pcId);
+    }
+
+    /** How many times {@link #seenAll} ran. */
+    public synchronized int sweeps() {
+        return sweeps;
+    }
+
     @Override
     public synchronized void addPushTarget(String pcId, String fcmToken) {
         if (!pcs.containsKey(pcId)) throw new StoreException("Unknown PC", null);

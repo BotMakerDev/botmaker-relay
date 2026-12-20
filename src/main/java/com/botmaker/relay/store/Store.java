@@ -21,6 +21,11 @@ public interface Store {
     /** Marks the PC seen now, which keeps it from the 90-day cleanup. */
     void seen(String pcId);
 
+    /** Marks all these PCs seen now, in one statement (the relay's hourly sweep of its connected PCs). */
+    default void seenAll(java.util.Collection<String> pcIds) {
+        for (String pcId : pcIds) seen(pcId);
+    }
+
     /** Registers a phone's FCM token for the PC. One token may be registered for several PCs; a repeat is a no-op. */
     void addPushTarget(String pcId, String fcmToken);
 

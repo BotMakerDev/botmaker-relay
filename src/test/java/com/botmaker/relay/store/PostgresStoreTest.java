@@ -178,6 +178,22 @@ class PostgresStoreTest {
         assertEquals(0, store.deleteUnseenSince(Instant.now().minus(Duration.ofDays(90))), "nothing more to delete");
     }
 
+    @Test
+    void theSeenSweepMarksEveryPcInOneStatement() throws SQLException {
+        String a = Ids.pcId();
+        String b = Ids.pcId();
+        String left = Ids.pcId();
+        for (String pc : List.of(a, b, left)) {
+            store.addPc(pc, Ids.hash(pc));
+            age(pc, 91);
+        }
+        store.seenAll(List.of(a, b));
+        store.seenAll(List.of());                        // nothing connected: no statement, no error
+        assertEquals(1, store.deleteUnseenSince(Instant.now().minus(Duration.ofDays(90))), "only the unswept one");
+        assertTrue(store.checkPc(a, Ids.hash(a)) && store.checkPc(b, Ids.hash(b)));
+        assertFalse(store.checkPc(left, Ids.hash(left)));
+    }
+
     private void age(String pc, int days) throws SQLException {
         try (Connection c = connect(); Statement s = c.createStatement()) {
             s.execute("update pilot.pcs set last_seen = now() - interval '" + days + " days' where pc_id = '" + pc

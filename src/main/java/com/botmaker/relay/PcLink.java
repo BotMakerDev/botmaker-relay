@@ -80,6 +80,21 @@ public final class PcLink implements Session.Listener.AutoDemanding {
         if (open != null) open.sendText(message.json(), Callback.NOOP);
     }
 
+    /** The relay's answers to this PC's push changes not yet sent. */
+    private final Answers answers = new Answers(Pairings.MAX_UNSENT_ANSWERS);
+
+    /**
+     * Sends a relay answer ({@code push-ack}, {@code push-nack}) to the PC. A PC that lets
+     * {@link Pairings#MAX_UNSENT_ANSWERS} pile up unread is closed with 1013; it reconnects.
+     */
+    void answer(RelayMessage message) {
+        Session open = session;
+        if (open == null) return;
+        if (!answers.send(message.json(), open::sendText)) {
+            open.close(StatusCode.TRY_AGAIN_LATER, "Too many unread answers", Callback.NOOP);
+        }
+    }
+
     /** Sends {@code message}, then closes. */
     void sendThenClose(RelayMessage message, int status, String reason) {
         Session open = session;

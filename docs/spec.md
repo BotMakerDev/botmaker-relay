@@ -217,10 +217,14 @@ Limits every relay socket enforces (also new in the fix wave):
   deletes the (PC, token) row only (a phone never removes another token or another PC's rows), `register-push`
   inserts unless the PC already holds 10 other tokens, checked in the same statement. They run off the socket
   threads on 4 store threads (a PC always on the same one, so one socket's changes apply in the order sent), each
-  with a queue of 64, on at most 4 database connections. Every change is answered on the socket that sent it:
-  `push-ack`, or `push-nack` when the queue is full, the database fails or times out, or the cap refuses. Nothing
-  is dropped silently and nothing is widened; the texts that ask are limited by the rate above. `seen` uses the same
-  threads and is skipped (logged) when its queue is full.
+  with a queue of 64, on at most 4 database connections. A PC may have at most 4 changes queued or running; past
+  that only that PC is refused, so it cannot fill a queue shared with other PCs. Every change is answered on the
+  socket that sent it: `push-ack`, or `push-nack` when a queue is full, the database fails or times out, or the
+  cap refuses. Nothing is dropped silently and nothing is widened; the texts that ask are limited by the rate above.
+- A socket that leaves 16 of these answers unsent (it does not read) is closed with 1013 `"Too many unread
+  answers"`; it reconnects. The relay never blocks or queues on it.
+- `seen` runs on its own thread, not the push threads: on a PC's connect, and once an hour for every connected PC
+  in one `UPDATE`. A `seen` that finds its queue (64) full is skipped and logged; the next hour marks the PC again.
 
 ### Hosting on the Pi (the homelab repo, not this one)
 
