@@ -3,6 +3,8 @@
 
 package com.botmaker.relay.store;
 
+import com.botmaker.relay.Ids;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -14,9 +16,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -55,7 +60,8 @@ public final class PostgresStore implements Store {
                 exists = row.next() && row.getBoolean(1);
             }
             if (!exists) s.execute("create schema if not exists pilot");
-            s.execute(schemaSql());
+            s.execute(schemaSql("/schema-v1.sql"));
+            s.execute(schemaSql("/schema-v2.sql"));
         } catch (SQLException e) {
             throw new StoreException("Cannot apply the database schema", e);
         }
@@ -202,12 +208,350 @@ public final class PostgresStore implements Store {
         return DriverManager.getConnection(url, props);
     }
 
-    private static String schemaSql() {
-        try (InputStream in = PostgresStore.class.getResourceAsStream("/schema-v1.sql")) {
-            if (in == null) throw new StoreException("schema-v1.sql is missing from the jar", null);
+    private static String schemaSql(String resource) {
+        try (InputStream in = PostgresStore.class.getResourceAsStream(resource)) {
+            if (in == null) throw new StoreException(resource + " is missing from the jar", null);
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
-            throw new StoreException("Cannot read schema-v1.sql", e);
+            throw new StoreException("Cannot read " + resource, e);
         }
     }
+
+    // ---- Accounts. Each method is one statement or one transaction, and every WHERE names the uid (or the device id
+    // only the signed-in phone holds): nothing here reads or changes another account's rows.
+
+    /** The age after which a join request is dead; the rows go at {@link #expire}, but they stop counting at once. */
+    private static final String JOIN_LIVE = "created > now() - interval '10 minutes'";
+    private static final int MAX_JOINS_PER_PC = 3;
+    private static final int MAX_JOINS_PER_ACCOUNT = 10;
+
+    @FunctionalInterface
+    private interface Work<T> {
+        T run(Connection c) throws SQLException;
+    }
+
+    /** Runs {@code work} in one transaction on one connection: it commits, or it rolls back and rethrows. */
+    private <T> T tx(String what, Work<T> work) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            c.setAutoCommit(false);
+            try {
+                T result = work.run(c);
+                c.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                try {
+                    c.rollback();
+                } catch (SQLException suppressed) {
+                    e.addSuppressed(suppressed);
+                }
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new StoreException(what, e);
+        }
+    }
+
+    private static int exec(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, params);
+            return q.executeUpdate();
+        }
+    }
+
+    private static void bind(PreparedStatement q, Object... params) throws SQLException {
+        for (int i = 0; i < params.length; i++) {
+            if (params[i] == null) q.setNull(i + 1, java.sql.Types.NULL);
+            else q.setObject(i + 1, params[i]);
+        }
+    }
+
+    private static List<String> strings(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, params);
+            List<String> out = new ArrayList<>();
+            try (ResultSet rows = q.executeQuery()) {
+                while (rows.next()) out.add(rows.getString(1));
+            }
+            return out;
+        }
+    }
+
+    private static boolean exists(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, params);
+            try (ResultSet rows = q.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
+            }
+        }
+    }
+
+    private static void upsertAccount(Connection c, String uid) throws SQLException {
+        exec(c, "insert into pilot.accounts (uid) values (?) on conflict (uid) do update set last_seen = now()", uid);
+    }
+
+    @Override
+    public void touchAccount(String uid) {
+        update("insert into pilot.accounts (uid) values (?) on conflict (uid) do update set last_seen = now()", uid);
+    }
+
+    @Override
+    public boolean claimPc(String pcId, String uid, String name) {
+        return tx("Cannot claim a PC", c -> {
+            int claimed = exec(c, "update pilot.pcs set owner_uid = ?, name = ? where pc_id = ? "
+                    + "and (owner_uid is null or owner_uid = ?)", uid, name, pcId, uid);
+            if (claimed == 0) return false;
+            upsertAccount(c, uid);
+            return true;
+        });
+    }
+
+    @Override
+    public void releasePc(String pcId, String uid) {
+        tx("Cannot release a PC", c -> {
+            int released = exec(c, "update pilot.pcs set owner_uid = null, name = null "
+                    + "where pc_id = ? and owner_uid = ?", pcId, uid);
+            if (released > 0) dropPcTies(c, pcId);
+            return null;
+        });
+    }
+
+    /** A PC with no owner holds no approvals, join requests or sealed pairings. */
+    private static void dropPcTies(Connection c, String pcId) throws SQLException {
+        exec(c, "delete from pilot.device_approvals where pc_id = ?", pcId);
+        exec(c, "delete from pilot.join_requests where pc_id = ?", pcId);
+        exec(c, "delete from pilot.sealed_pairings where pc_id = ?", pcId);
+    }
+
+    @Override
+    public List<PcRow> pcsOf(String uid, String deviceId) {
+        String sql = """
+                select p.pc_id, coalesce(p.name, ''),
+                       exists (select 1 from pilot.device_approvals a
+                               join pilot.devices d on d.device_id = a.device_id
+                               where a.pc_id = p.pc_id and a.device_id = ? and d.uid = ?)
+                from pilot.pcs p where p.owner_uid = ? order by p.created, p.pc_id""";
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, deviceId, uid, uid);
+            List<PcRow> out = new ArrayList<>();
+            try (ResultSet rows = q.executeQuery()) {
+                while (rows.next()) out.add(new PcRow(rows.getString(1), rows.getString(2), rows.getBoolean(3)));
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot list PCs", e);
+        }
+    }
+
+    @Override
+    public String addDevice(String uid, byte[] publicKey, String name) {
+        String deviceId = Ids.deviceId();
+        return tx("Cannot add a device", c -> {
+            upsertAccount(c, uid);
+            exec(c, "insert into pilot.devices (device_id, uid, public_key, name) values (?, ?, ?, ?)",
+                    deviceId, uid, publicKey, name);
+            return deviceId;
+        });
+    }
+
+    @Override
+    public List<DeviceRow> devicesOf(String uid) {
+        String sql = "select device_id, name, public_key, last_seen from pilot.devices where uid = ? "
+                + "order by created, device_id";
+        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+            q.setString(1, uid);
+            List<DeviceRow> out = new ArrayList<>();
+            try (ResultSet rows = q.executeQuery()) {
+                while (rows.next()) {
+                    out.add(new DeviceRow(rows.getString(1), rows.getString(2), rows.getBytes(3),
+                            rows.getTimestamp(4).toInstant()));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot list devices", e);
+        }
+    }
+
+    @Override
+    public List<String> removeDevice(String uid, String deviceId) {
+        return tx("Cannot remove a device", c -> {
+            List<String> pcIds = strings(c, "select a.pc_id from pilot.device_approvals a "
+                    + "join pilot.devices d on d.device_id = a.device_id where a.device_id = ? and d.uid = ?",
+                    deviceId, uid);
+            if (exec(c, "delete from pilot.devices where device_id = ? and uid = ?", deviceId, uid) == 0) {
+                return List.of();
+            }
+            if (!pcIds.isEmpty()) {
+                try (PreparedStatement q = c.prepareStatement(
+                        "update pilot.pcs set rekey_due = true where pc_id = any (?)")) {
+                    q.setArray(1, c.createArrayOf("text", pcIds.toArray()));
+                    q.executeUpdate();
+                }
+            }
+            return pcIds;
+        });
+    }
+
+    @Override
+    public void approve(String pcId, String deviceId) {
+        update("insert into pilot.device_approvals (pc_id, device_id) "
+                + "select p.pc_id, d.device_id from pilot.pcs p join pilot.devices d on d.uid = p.owner_uid "
+                + "where p.pc_id = ? and d.device_id = ? on conflict do nothing", pcId, deviceId);
+    }
+
+    @Override
+    public boolean isApproved(String pcId, String deviceId) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            return exists(c, "select exists (select 1 from pilot.device_approvals where pc_id = ? and device_id = ?)",
+                    pcId, deviceId);
+        } catch (SQLException e) {
+            throw new StoreException("Cannot read approvals", e);
+        }
+    }
+
+    /**
+     * One transaction. The account row is locked first, so two asks of one account (and so of one PC: only its
+     * owner's devices ask for it) never pass the caps together.
+     */
+    @Override
+    public Optional<JoinRow> addJoin(String uid, String pcId, String deviceId) {
+        return tx("Cannot add a join request", c -> {
+            if (strings(c, "select uid from pilot.accounts where uid = ? for update", uid).isEmpty()) {
+                return Optional.<JoinRow>empty();
+            }
+            return addJoinLocked(c, uid, pcId, deviceId);
+        });
+    }
+
+    private Optional<JoinRow> addJoinLocked(Connection c, String uid, String pcId, String deviceId)
+            throws SQLException {
+        // The device and the PC must both be this uid's.
+        String name;
+        byte[] key;
+        try (PreparedStatement q = c.prepareStatement("select d.name, d.public_key from pilot.devices d "
+                + "join pilot.pcs p on p.owner_uid = d.uid where d.uid = ? and d.device_id = ? and p.pc_id = ?")) {
+            bind(q, uid, deviceId, pcId);
+            try (ResultSet rows = q.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                name = rows.getString(1);
+                key = rows.getBytes(2);
+            }
+        }
+        try (PreparedStatement q = c.prepareStatement("select id, created from pilot.join_requests "
+                + "where pc_id = ? and device_id = ? and " + JOIN_LIVE + " order by created limit 1")) {
+            bind(q, pcId, deviceId);
+            try (ResultSet rows = q.executeQuery()) {
+                if (rows.next()) {
+                    return Optional.of(new JoinRow(rows.getString(1), pcId, deviceId, name, key,
+                            rows.getTimestamp(2).toInstant()));
+                }
+            }
+        }
+        if (count(c, "select count(*) from pilot.join_requests where pc_id = ? and " + JOIN_LIVE, pcId)
+                >= MAX_JOINS_PER_PC) {
+            return Optional.empty();
+        }
+        if (count(c, "select count(*) from pilot.join_requests r join pilot.devices d on d.device_id = r.device_id "
+                + "where d.uid = ? and r." + JOIN_LIVE, uid) >= MAX_JOINS_PER_ACCOUNT) {
+            return Optional.empty();
+        }
+        String requestId = Ids.joinId();
+        try (PreparedStatement q = c.prepareStatement(
+                "insert into pilot.join_requests (id, pc_id, device_id) values (?, ?, ?) returning created")) {
+            bind(q, requestId, pcId, deviceId);
+            try (ResultSet rows = q.executeQuery()) {
+                rows.next();
+                return Optional.of(new JoinRow(requestId, pcId, deviceId, name, key, rows.getTimestamp(1).toInstant()));
+            }
+        }
+    }
+
+    private static int count(Connection c, String sql, Object... params) throws SQLException {
+        try (PreparedStatement q = c.prepareStatement(sql)) {
+            bind(q, params);
+            try (ResultSet rows = q.executeQuery()) {
+                rows.next();
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    @Override
+    public void answerJoin(String requestId, byte[] sealedOrNull) {
+        if (sealedOrNull == null) update("delete from pilot.join_requests where id = ?", requestId);
+        else update("update pilot.join_requests set sealed_reply = ? where id = ?", sealedOrNull, requestId);
+    }
+
+    @Override
+    public void putSealed(String pcId, String deviceId, byte[] blob) {
+        update("insert into pilot.sealed_pairings (pc_id, device_id, blob) select ?, ?, ? "
+                + "where exists (select 1 from pilot.device_approvals where pc_id = ? and device_id = ?) "
+                + "on conflict (pc_id, device_id) do update set blob = excluded.blob, created = now()",
+                pcId, deviceId, blob, pcId, deviceId);
+    }
+
+    @Override
+    public List<Map.Entry<String, byte[]>> takeSealed(String deviceId) {
+        try (Slot slot = slot(); Connection c = connect();
+             PreparedStatement q = c.prepareStatement(
+                     "delete from pilot.sealed_pairings where device_id = ? returning pc_id, blob")) {
+            q.setString(1, deviceId);
+            List<Map.Entry<String, byte[]>> out = new ArrayList<>();
+            try (ResultSet rows = q.executeQuery()) {
+                while (rows.next()) out.add(Map.entry(rows.getString(1), rows.getBytes(2)));
+            }
+            out.sort(Map.Entry.comparingByKey());
+            return out;
+        } catch (SQLException e) {
+            throw new StoreException("Cannot take sealed pairings", e);
+        }
+    }
+
+    @Override
+    public boolean rekeyDue(String pcId) {
+        try (Slot slot = slot(); Connection c = connect()) {
+            return exists(c, "select rekey_due from pilot.pcs where pc_id = ?", pcId);
+        } catch (SQLException e) {
+            throw new StoreException("Cannot read a PC", e);
+        }
+    }
+
+    @Override
+    public void clearRekeyDue(String pcId) {
+        update("update pilot.pcs set rekey_due = false where pc_id = ?", pcId);
+    }
+
+    @Override
+    public List<String> deleteAccount(String uid) {
+        return tx("Cannot delete an account", c -> {
+            List<String> pcIds = releaseOwnedBy(c, "owner_uid = ?", uid);
+            exec(c, "delete from pilot.accounts where uid = ?", uid);   // devices and what hangs on them cascade
+            return pcIds;
+        });
+    }
+
+    /** Frees every PC matching the condition and marks it {@code rekey_due}; returns their ids. */
+    private static List<String> releaseOwnedBy(Connection c, String condition, Object... params) throws SQLException {
+        List<String> pcIds = strings(c, "update pilot.pcs set owner_uid = null, name = null, rekey_due = true "
+                + "where " + condition + " returning pc_id", params);
+        for (String pcId : pcIds) dropPcTies(c, pcId);
+        return pcIds;
+    }
+
+    @Override
+    public int expire(Instant now) {
+        Timestamp joinCutoff = Timestamp.from(now.minus(JOIN_TTL));
+        Timestamp sealedCutoff = Timestamp.from(now.minus(SEALED_TTL));
+        Timestamp accountCutoff = Timestamp.from(now.minus(ACCOUNT_TTL));
+        return tx("Cannot expire account data", c -> {
+            int gone = exec(c, "delete from pilot.join_requests where created < ?", joinCutoff);
+            gone += exec(c, "delete from pilot.sealed_pairings where created < ?", sealedCutoff);
+            releaseOwnedBy(c, "owner_uid in (select uid from pilot.accounts where last_seen < ?)", accountCutoff);
+            return gone + exec(c, "delete from pilot.accounts where last_seen < ?", accountCutoff);
+        });
+    }
+
+    static final Duration JOIN_TTL = Duration.ofMinutes(10);
+    static final Duration SEALED_TTL = Duration.ofDays(30);
+    static final Duration ACCOUNT_TTL = Duration.ofDays(2 * 365);
 }

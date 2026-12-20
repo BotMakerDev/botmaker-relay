@@ -5,10 +5,13 @@ package com.botmaker.relay.store;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * What the relay keeps: the PCs that registered (a hash of each one's secret, never the secret) and the phones'
- * push tokens. Nothing else is stored. Methods throw {@link StoreException} when the database fails.
+ * push tokens, and, for signed-in phones, accounts (a uid, devices' public keys, PC names, approvals, join requests,
+ * sealed pairings). No email, no person's name, no token, no private key. Methods throw {@link StoreException} when the database fails.
  */
 public interface Store {
 
@@ -49,4 +52,98 @@ public interface Store {
 
     /** Deletes the PCs last seen before {@code cutoff}, and their tokens; returns how many PCs went. */
     int deleteUnseenSince(Instant cutoff);
+
+    // ---- Accounts. Every method below is scoped by the caller's verified uid (or by a device id only a signed-in
+    // phone knows); none reads or changes another account's rows. They hold no email, no person's name, no token.
+
+    /** A PC as its owner's phone lists it: {@code approved} says whether the asking device holds its pairing. */
+    record PcRow(String pcId, String name, boolean approved) {
+    }
+
+    /** A signed-in phone: its public key (never a private one) and its name. */
+    record DeviceRow(String deviceId, String name, byte[] publicKey, Instant lastSeen) {
+    }
+
+    /** A phone asking to join a PC: the PC's owner shows {@code deviceName} and a check code from {@code publicKey}. */
+    record JoinRow(String requestId, String pcId, String deviceId, String deviceName, byte[] publicKey,
+                   Instant created) {
+    }
+
+    /** Creates the account row, or marks it seen now. */
+    void touchAccount(String uid);
+
+    /**
+     * Makes {@code uid} the owner of the PC and sets its name, creating the account row. False when another account
+     * owns it or the PC is unknown; true when {@code uid} already owns it (a rename).
+     */
+    boolean claimPc(String pcId, String uid, String name);
+
+    /**
+     * {@code uid} gives the PC up, if it owns it: the PC has no owner afterwards and no approvals, join requests or
+     * sealed pairings. Anyone else's call changes nothing.
+     */
+    void releasePc(String pcId, String uid);
+
+    /** The PCs {@code uid} owns; {@code approved} is true for those {@code deviceId} (one of {@code uid}'s) holds. */
+    List<PcRow> pcsOf(String uid, String deviceId);
+
+    /** Adds a device to the account (creating the account row) and returns its new id. */
+    String addDevice(String uid, byte[] publicKey, String name);
+
+    /** The devices of {@code uid}. */
+    List<DeviceRow> devicesOf(String uid);
+
+    /**
+     * Removes the device if it is {@code uid}'s, with its approvals, join requests and sealed pairings, and marks every
+     * PC it was approved for {@code rekey_due}. Returns those PC ids; empty (and nothing changed) when it is not
+     * {@code uid}'s.
+     */
+    List<String> removeDevice(String uid, String deviceId);
+
+    /**
+     * Records that the device holds the PC's pairing. Only a device of the PC's own owner is recorded; any other pair
+     * is ignored. A repeat is a no-op.
+     */
+    void approve(String pcId, String deviceId);
+
+    /** True when the device holds the PC's pairing. */
+    boolean isApproved(String pcId, String deviceId);
+
+    /**
+     * {@code uid}'s device asks to join one of {@code uid}'s PCs. A repeat from the same device for the same PC returns
+     * the pending request. Empty (and nothing stored) when the PC or the device is not {@code uid}'s, or when 3
+     * requests are pending for the PC or 10 for the account.
+     */
+    Optional<JoinRow> addJoin(String uid, String pcId, String deviceId);
+
+    /** Answers a join request: a sealed reply keeps it (until it expires); {@code null}, a refusal, deletes it. */
+    void answerJoin(String requestId, byte[] sealedOrNull);
+
+    /**
+     * Keeps the sealed pairing for a device (a newer one replaces the older). Only for a device already
+     * {@link #approve approved} for the PC; any other pair is ignored.
+     */
+    void putSealed(String pcId, String deviceId, byte[] blob);
+
+    /** Returns the device's sealed pairings, pcId to blob, and deletes them. The caller proves the device is its own. */
+    List<Map.Entry<String, byte[]>> takeSealed(String deviceId);
+
+    /** True when the PC must re-key before the relay routes any phone to it. */
+    boolean rekeyDue(String pcId);
+
+    /** The PC has re-keyed. */
+    void clearRekeyDue(String pcId);
+
+    /**
+     * Deletes the account with its devices, approvals, join requests and sealed pairings; releases its PCs and marks
+     * them {@code rekey_due}. Returns those PC ids; empty when there is no such account.
+     */
+    List<String> deleteAccount(String uid);
+
+    /**
+     * Drops join requests older than 10 minutes, sealed pairings older than 30 days and accounts unseen for 2 years
+     * (their PCs are released and marked {@code rekey_due}). Returns how many rows went, accounts counted without
+     * their devices.
+     */
+    int expire(Instant now);
 }

@@ -37,6 +37,16 @@ public final class Ids {
         return out.toString();
     }
 
+    /** A device id: 128 random bits in the same form as a PC id. It names a signed-in phone and holds no secret. */
+    public static String deviceId() {
+        return pcId();
+    }
+
+    /** A join request id: 128 random bits in the same form as a PC id. */
+    public static String joinId() {
+        return pcId();
+    }
+
     /** 256 random bits as 43 base64url characters, no padding. */
     public static String secret() {
         byte[] bits = new byte[32];

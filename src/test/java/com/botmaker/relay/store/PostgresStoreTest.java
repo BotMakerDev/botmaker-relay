@@ -24,12 +24,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs against a real Postgres 17 in Docker; skipped, not faked, when Docker is not there. */
 @Testcontainers(disabledWithoutDocker = true)
-class PostgresStoreTest {
+class PostgresStoreTest extends AccountStoreContract {
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
 
     private PostgresStore store;
+
+    @Override
+    Store store() {
+        return store;
+    }
+
+    /** The rows carry the database's own clock, which a test cannot move: the sweep's "now" moves instead. */
+    @Override
+    Instant later(Duration d) {
+        return Instant.now().plus(d);
+    }
 
     @BeforeEach
     void freshStore() throws SQLException {
@@ -133,6 +144,43 @@ class PostgresStoreTest {
         limited.addPc(pc, Ids.hash("x"));
         PostgresStore again = new PostgresStore(POSTGRES.getJdbcUrl(), "relay_only", "relay-only-test");
         assertTrue(again.checkPc(pc, Ids.hash("x")));
+        assertTrue(again.claimPc(pc, "u1", "Desk"), "schema v2 (alter table on pcs) ran under the limited role");
+        assertEquals(1, again.pcsOf("u1", null).size());
+    }
+
+    @Test
+    void theAccountSchemaIsAppliedTwiceAndKeepsItsRows() {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        assertTrue(store.claimPc(pc, "u1", "Desk"));
+        String device = store.addDevice("u1", new byte[]{1}, "Phone");
+        store.approve(pc, device);
+        PostgresStore second = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword());
+        assertTrue(second.isApproved(pc, device));
+        assertEquals(1, second.pcsOf("u1", device).size());
+    }
+
+    @Test
+    void deletingAPcDeletesItsApprovalsAndJoins() throws SQLException {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        store.claimPc(pc, "u1", "Desk");
+        String device = store.addDevice("u1", new byte[]{1}, "Phone");
+        store.approve(pc, device);
+        store.putSealed(pc, device, new byte[]{7});
+        store.addJoin("u1", pc, device);
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("delete from pilot.pcs where pc_id = '" + pc + "'");
+            for (String table : List.of("device_approvals", "sealed_pairings", "join_requests")) {
+                var rows = s.executeQuery("select count(*) from pilot." + table);
+                rows.next();
+                assertEquals(0, rows.getInt(1), table + " went with the PC");
+            }
+            var devices = s.executeQuery("select count(*) from pilot.devices");
+            devices.next();
+            assertEquals(1, devices.getInt(1), "the device belongs to the account, not the PC");
+        }
     }
 
     @Test

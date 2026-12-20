@@ -4,14 +4,35 @@
 package com.botmaker.relay.store;
 
 import com.botmaker.relay.Ids;
+import com.botmaker.relay.MutableClock;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-class MemoryStoreTest {
+class MemoryStoreTest extends AccountStoreContract {
+
+    private static final Instant START = Instant.parse("2026-12-20T10:00:00Z");
+
+    private MutableClock clock;
+
+    @Override
+    Store store() {
+        clock = new MutableClock(START);
+        return new MemoryStore(clock);
+    }
+
+    @Override
+    Instant later(Duration d) {
+        Instant target = START.plus(d);
+        Duration gap = Duration.between(clock.instant(), target);
+        if (!gap.isNegative()) clock.advance(gap);
+        return clock.instant();
+    }
 
     @Test
     void tokenSharedByTwoPcs() {

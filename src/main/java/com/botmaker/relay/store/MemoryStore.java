@@ -3,14 +3,20 @@
 
 package com.botmaker.relay.store;
 
+import com.botmaker.relay.Ids;
+
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -106,7 +112,237 @@ public final class MemoryStore implements Store {
         gone.forEach(id -> {
             pcs.remove(id);
             pcToTokens.remove(id);
+            owners.remove(id);
+            pcNames.remove(id);
+            rekey.remove(id);
+            dropPcTies(id);
         });
         return gone.size();
+    }
+
+    // ---- Accounts. Same rules as PostgresStore; all of it guarded by this.
+
+    private record Device(String uid, String name, byte[] publicKey, Instant created, Instant lastSeen) {
+    }
+
+    private record Join(String requestId, String pcId, String deviceId, Instant created, byte[] reply) {
+    }
+
+    private record Sealed(byte[] blob, Instant created) {
+    }
+
+    private static final Duration JOIN_TTL = Duration.ofMinutes(10);
+    private static final Duration SEALED_TTL = Duration.ofDays(30);
+    private static final Duration ACCOUNT_TTL = Duration.ofDays(2 * 365);
+    private static final int MAX_JOINS_PER_PC = 3;
+    private static final int MAX_JOINS_PER_ACCOUNT = 10;
+
+    private final Map<String, Instant> accounts = new LinkedHashMap<>();       // uid -> last seen
+    private final Map<String, String> owners = new HashMap<>();                // pcId -> uid
+    private final Map<String, String> pcNames = new HashMap<>();
+    private final Set<String> rekey = new HashSet<>();
+    private final Map<String, Device> devices = new LinkedHashMap<>();         // deviceId -> device
+    private final Map<String, Set<String>> approvals = new HashMap<>();        // pcId -> deviceIds
+    private final Map<String, Join> joins = new LinkedHashMap<>();             // requestId -> join
+    private final Map<String, Map<String, Sealed>> sealed = new HashMap<>();   // deviceId -> pcId -> blob
+
+    @Override
+    public synchronized void touchAccount(String uid) {
+        accounts.put(uid, clock.instant());
+    }
+
+    @Override
+    public synchronized boolean claimPc(String pcId, String uid, String name) {
+        if (!pcs.containsKey(pcId)) return false;
+        String owner = owners.get(pcId);
+        if (owner != null && !owner.equals(uid)) return false;
+        owners.put(pcId, uid);
+        pcNames.put(pcId, name);
+        touchAccount(uid);
+        return true;
+    }
+
+    @Override
+    public synchronized void releasePc(String pcId, String uid) {
+        if (!uid.equals(owners.get(pcId))) return;
+        owners.remove(pcId);
+        pcNames.remove(pcId);
+        dropPcTies(pcId);
+    }
+
+    /** A PC with no owner holds no approvals, join requests or sealed pairings. */
+    private void dropPcTies(String pcId) {
+        approvals.remove(pcId);
+        joins.values().removeIf(j -> j.pcId().equals(pcId));
+        sealed.values().forEach(byPc -> byPc.remove(pcId));
+    }
+
+    @Override
+    public synchronized List<PcRow> pcsOf(String uid, String deviceId) {
+        Device device = deviceId == null ? null : devices.get(deviceId);
+        boolean deviceIsUids = device != null && device.uid().equals(uid);
+        return owners.entrySet().stream()
+                .filter(e -> e.getValue().equals(uid))
+                .map(Map.Entry::getKey)
+                .sorted()
+                .map(pcId -> new PcRow(pcId, pcNames.getOrDefault(pcId, ""),
+                        deviceIsUids && approvals.getOrDefault(pcId, Set.of()).contains(deviceId)))
+                .toList();
+    }
+
+    @Override
+    public synchronized String addDevice(String uid, byte[] publicKey, String name) {
+        touchAccount(uid);
+        String deviceId = Ids.deviceId();
+        Instant now = clock.instant();
+        devices.put(deviceId, new Device(uid, name, publicKey.clone(), now, now));
+        return deviceId;
+    }
+
+    @Override
+    public synchronized List<DeviceRow> devicesOf(String uid) {
+        return devices.entrySet().stream()
+                .filter(e -> e.getValue().uid().equals(uid))
+                .map(e -> new DeviceRow(e.getKey(), e.getValue().name(), e.getValue().publicKey().clone(),
+                        e.getValue().lastSeen()))
+                .toList();
+    }
+
+    @Override
+    public synchronized List<String> removeDevice(String uid, String deviceId) {
+        Device device = devices.get(deviceId);
+        if (device == null || !device.uid().equals(uid)) return List.of();
+        List<String> pcIds = approvals.entrySet().stream()
+                .filter(e -> e.getValue().contains(deviceId))
+                .map(Map.Entry::getKey)
+                .toList();
+        forgetDevice(deviceId);
+        rekey.addAll(pcIds);
+        return pcIds;
+    }
+
+    private void forgetDevice(String deviceId) {
+        devices.remove(deviceId);
+        approvals.values().forEach(ids -> ids.remove(deviceId));
+        joins.values().removeIf(j -> j.deviceId().equals(deviceId));
+        sealed.remove(deviceId);
+    }
+
+    @Override
+    public synchronized void approve(String pcId, String deviceId) {
+        Device device = devices.get(deviceId);
+        String owner = owners.get(pcId);
+        if (device == null || owner == null || !owner.equals(device.uid())) return;
+        approvals.computeIfAbsent(pcId, id -> new HashSet<>()).add(deviceId);
+    }
+
+    @Override
+    public synchronized boolean isApproved(String pcId, String deviceId) {
+        return approvals.getOrDefault(pcId, Set.of()).contains(deviceId);
+    }
+
+    @Override
+    public synchronized Optional<JoinRow> addJoin(String uid, String pcId, String deviceId) {
+        Device device = devices.get(deviceId);
+        if (device == null || !device.uid().equals(uid) || !uid.equals(owners.get(pcId))) return Optional.empty();
+        Instant live = clock.instant().minus(JOIN_TTL);
+        List<Join> pending = joins.values().stream().filter(j -> j.created().isAfter(live)).toList();
+        for (Join j : pending) {
+            if (j.pcId().equals(pcId) && j.deviceId().equals(deviceId)) return Optional.of(row(j, device));
+        }
+        if (pending.stream().filter(j -> j.pcId().equals(pcId)).count() >= MAX_JOINS_PER_PC) return Optional.empty();
+        if (pending.stream().filter(j -> devices.get(j.deviceId()).uid().equals(uid)).count()
+                >= MAX_JOINS_PER_ACCOUNT) {
+            return Optional.empty();
+        }
+        Join join = new Join(Ids.joinId(), pcId, deviceId, clock.instant(), null);
+        joins.put(join.requestId(), join);
+        return Optional.of(row(join, device));
+    }
+
+    private static JoinRow row(Join j, Device device) {
+        return new JoinRow(j.requestId(), j.pcId(), j.deviceId(), device.name(), device.publicKey().clone(),
+                j.created());
+    }
+
+    @Override
+    public synchronized void answerJoin(String requestId, byte[] sealedOrNull) {
+        Join join = joins.get(requestId);
+        if (join == null) return;
+        if (sealedOrNull == null) joins.remove(requestId);
+        else joins.put(requestId, new Join(requestId, join.pcId(), join.deviceId(), join.created(),
+                sealedOrNull.clone()));
+    }
+
+    @Override
+    public synchronized void putSealed(String pcId, String deviceId, byte[] blob) {
+        if (!isApproved(pcId, deviceId)) return;
+        sealed.computeIfAbsent(deviceId, id -> new HashMap<>()).put(pcId, new Sealed(blob.clone(), clock.instant()));
+    }
+
+    @Override
+    public synchronized List<Map.Entry<String, byte[]>> takeSealed(String deviceId) {
+        Map<String, Sealed> byPc = sealed.remove(deviceId);
+        if (byPc == null) return List.of();
+        return byPc.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .<Map.Entry<String, byte[]>>map(e -> Map.entry(e.getKey(), e.getValue().blob()))
+                .toList();
+    }
+
+    @Override
+    public synchronized boolean rekeyDue(String pcId) {
+        return rekey.contains(pcId);
+    }
+
+    @Override
+    public synchronized void clearRekeyDue(String pcId) {
+        rekey.remove(pcId);
+    }
+
+    @Override
+    public synchronized List<String> deleteAccount(String uid) {
+        List<String> pcIds = releaseOwnedBy(uid);
+        accounts.remove(uid);
+        List<String> mine =devices.entrySet().stream().filter(e -> e.getValue().uid().equals(uid))
+                .map(Map.Entry::getKey).toList();
+        mine.forEach(this::forgetDevice);
+        return pcIds;
+    }
+
+    /** Frees every PC {@code uid} owns and marks it {@code rekey_due}. */
+    private List<String> releaseOwnedBy(String uid) {
+        List<String> pcIds = owners.entrySet().stream().filter(e -> e.getValue().equals(uid))
+                .map(Map.Entry::getKey).toList();
+        for (String pcId : pcIds) {
+            owners.remove(pcId);
+            pcNames.remove(pcId);
+            dropPcTies(pcId);
+            rekey.add(pcId);
+        }
+        return pcIds;
+    }
+
+    @Override
+    public synchronized int expire(Instant now) {
+        int gone = 0;
+        Instant joinCutoff = now.minus(JOIN_TTL);
+        int before = joins.size();
+        joins.values().removeIf(j -> j.created().isBefore(joinCutoff));
+        gone += before - joins.size();
+        Instant sealedCutoff = now.minus(SEALED_TTL);
+        for (Map<String, Sealed> byPc : sealed.values()) {
+            int n = byPc.size();
+            byPc.values().removeIf(s -> s.created().isBefore(sealedCutoff));
+            gone += n - byPc.size();
+        }
+        Instant accountCutoff = now.minus(ACCOUNT_TTL);
+        List<String> stale = accounts.entrySet().stream().filter(e -> e.getValue().isBefore(accountCutoff))
+                .map(Map.Entry::getKey).toList();
+        for (String uid : stale) {
+            deleteAccount(uid);
+            gone++;
+        }
+        return gone;
     }
 }
