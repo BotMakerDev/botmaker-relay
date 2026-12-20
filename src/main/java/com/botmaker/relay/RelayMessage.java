@@ -390,13 +390,22 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Relay to phone: the message of type {@code of} was not done, for {@code reason} (one word, no detail). */
-    record AccountError(String of, String reason) implements RelayMessage {
+    /**
+     * Relay to phone or PC: the message of type {@code of} was not done, for {@code reason} (one word, no detail).
+     * {@code requestId}, when not null, is the join request the message named, echoed as received
+     * ({@code join-open}, {@code join-reveal}, {@code approve}, {@code refuse}); null leaves it out.
+     */
+    record AccountError(String of, String reason, String requestId) implements RelayMessage {
+        AccountError(String of, String reason) {
+            this(of, reason, null);
+        }
+
         @Override
         public String json() {
             ObjectNode out = start("error");
             out.put("of", of);
             out.put("reason", reason);
+            if (requestId != null) out.put("requestId", requestId);
             return out.toString();
         }
     }

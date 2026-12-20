@@ -785,6 +785,61 @@ class AccountSocketTest {
         assertEquals("pairing", type(joiner.peer.nextText()));
     }
 
+    @Test
+    void joinOpenErrorCarriesRequestId() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone first = device("uid-a", "first");
+        Phone second = device("uid-a", "second");
+        store.approve(pc.id, first.id);
+        store.approve(pc.id, second.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, first, second);
+        open(first.peer, requestId, joiner.peer);
+
+        second.peer.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        JsonNode phoneError = node(second.peer.nextText());
+        assertReason(phoneError.toString(), "join-open", "taken");
+        assertEquals(requestId, phoneError.get("requestId").asText());
+        pc.control.text(msg("join-open", "requestId", requestId, "nonce", b64(bytes(32))));
+        JsonNode pcError = node(pc.control.nextText());
+        assertReason(pcError.toString(), "join-open", "taken");
+        assertEquals(requestId, pcError.get("requestId").asText());
+
+        // An unknown request is echoed as received.
+        String unknown = Ids.joinId();
+        second.peer.text(msg("join-open", "requestId", unknown, "nonce", b64(bytes(32))));
+        JsonNode unknownError = node(second.peer.nextText());
+        assertReason(unknownError.toString(), "join-open", "unknown-request");
+        assertEquals(unknown, unknownError.get("requestId").asText());
+        joiner.peer.text(msg("join-reveal", "requestId", unknown, "salt", b64(bytes(32))));
+        assertEquals(unknown, node(joiner.peer.nextText()).get("requestId").asText());
+
+        // An error not tied to a request names none.
+        second.peer.text(msg("join", "pcId", pc.id));
+        assertNull(node(second.peer.nextText()).get("requestId"));
+    }
+
+    @Test
+    void approveErrorCarriesRequestId() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone opener = device("uid-a", "opener");
+        Phone other = device("uid-a", "other");
+        store.approve(pc.id, opener.id);
+        store.approve(pc.id, other.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, opener, other);
+        openAndReveal(opener.peer, requestId, joiner.peer);
+
+        other.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        JsonNode approve = node(other.peer.nextText());
+        assertReason(approve.toString(), "approve", "not-opener");
+        assertEquals(requestId, approve.get("requestId").asText());
+        other.peer.text(msg("refuse", "requestId", requestId));
+        JsonNode refuse = node(other.peer.nextText());
+        assertReason(refuse.toString(), "refuse", "not-opener");
+        assertEquals(requestId, refuse.get("requestId").asText());
+    }
+
     // ---- helpers
 
     private record Phone(Peer peer, String id, byte[] priv, byte[] pub) {

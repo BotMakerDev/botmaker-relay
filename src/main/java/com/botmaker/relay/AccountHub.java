@@ -208,11 +208,12 @@ final class AccountHub implements AutoCloseable {
             case RelayMessage.HelloDevice m -> run(socket, "hello-device", () -> helloDevice(socket, m.deviceId()));
             case RelayMessage.Pcs m -> run(socket, "pcs", () -> pcs(socket));
             case RelayMessage.Join m -> run(socket, "join", () -> join(socket, m.pcId(), RelayMessage.bytes(m.commit())));
-            case RelayMessage.JoinOpen m -> run(socket, "join-open", () -> joinOpen(socket, m));
-            case RelayMessage.JoinReveal m -> run(socket, "join-reveal", () -> joinReveal(socket, m));
-            case RelayMessage.Approve m -> run(socket, "approve",
+            case RelayMessage.JoinOpen m -> run(socket, "join-open", m.requestId(), () -> joinOpen(socket, m));
+            case RelayMessage.JoinReveal m -> run(socket, "join-reveal", m.requestId(), () -> joinReveal(socket, m));
+            case RelayMessage.Approve m -> run(socket, "approve", m.requestId(),
                     () -> answer(socket, "approve", m.requestId(), RelayMessage.bytes(m.sealed())));
-            case RelayMessage.Refuse m -> run(socket, "refuse", () -> answer(socket, "refuse", m.requestId(), null));
+            case RelayMessage.Refuse m -> run(socket, "refuse", m.requestId(),
+                    () -> answer(socket, "refuse", m.requestId(), null));
             case RelayMessage.Devices m -> run(socket, "devices", () -> devices(socket));
             case RelayMessage.RemoveDevice m -> run(socket, "remove-device", () -> removeDevice(socket, m.deviceId()));
             case RelayMessage.DeleteAccount m -> run(socket, "delete-account", () -> deleteAccount(socket));
@@ -405,25 +406,25 @@ final class AccountHub implements AutoCloseable {
         String uid = socket.uid;
         String deviceId = socket.deviceId;
         if (deviceId == null) {
-            socket.send(new RelayMessage.AccountError("join-open", "no-device"));
+            socket.send(new RelayMessage.AccountError("join-open", "no-device", m.requestId()));
             return;
         }
         Optional<Store.JoinRow> found = store.joinOf(uid, m.requestId());
         if (found.isEmpty()) {
-            socket.send(new RelayMessage.AccountError("join-open", "unknown-request"));
+            socket.send(new RelayMessage.AccountError("join-open", "unknown-request", m.requestId()));
             return;
         }
         Store.JoinRow row = found.get();
         if (row.deviceId().equals(deviceId)) {
-            socket.send(new RelayMessage.AccountError("join-open", "self"));
+            socket.send(new RelayMessage.AccountError("join-open", "self", m.requestId()));
             return;
         }
         if (!store.isApproved(row.pcId(), deviceId)) {
-            socket.send(new RelayMessage.AccountError("join-open", "not-approved"));
+            socket.send(new RelayMessage.AccountError("join-open", "not-approved", m.requestId()));
             return;
         }
         if (!store.openJoin(row.pcId(), m.requestId(), deviceId)) {
-            socket.send(new RelayMessage.AccountError("join-open", "taken"));
+            socket.send(new RelayMessage.AccountError("join-open", "taken", m.requestId()));
             return;
         }
         opened(new Opened(m.requestId(), row.pcId(), uid, deviceId, socket, null, clock.instant()), row.deviceId(),
@@ -436,11 +437,11 @@ final class AccountHub implements AutoCloseable {
         Optional<Store.JoinRow> found = owner.flatMap(uid -> store.joinOf(uid, m.requestId()))
                 .filter(row -> row.pcId().equals(link.pcId));
         if (found.isEmpty()) {
-            link.answer(new RelayMessage.AccountError("join-open", "unknown-request"));
+            link.answer(new RelayMessage.AccountError("join-open", "unknown-request", m.requestId()));
             return;
         }
         if (!store.openJoin(link.pcId, m.requestId(), Store.PC_OPENER)) {
-            link.answer(new RelayMessage.AccountError("join-open", "taken"));
+            link.answer(new RelayMessage.AccountError("join-open", "taken", m.requestId()));
             return;
         }
         opened(new Opened(m.requestId(), link.pcId, owner.get(), Store.PC_OPENER, null, link, clock.instant()),
@@ -471,18 +472,18 @@ final class AccountHub implements AutoCloseable {
         String uid = socket.uid;
         String deviceId = socket.deviceId;
         if (deviceId == null) {
-            socket.send(new RelayMessage.AccountError("join-reveal", "no-device"));
+            socket.send(new RelayMessage.AccountError("join-reveal", "no-device", m.requestId()));
             return;
         }
         Optional<Store.JoinRow> found = store.joinOf(uid, m.requestId()).filter(row -> row.deviceId().equals(deviceId));
         if (found.isEmpty()) {
-            socket.send(new RelayMessage.AccountError("join-reveal", "unknown-request"));
+            socket.send(new RelayMessage.AccountError("join-reveal", "unknown-request", m.requestId()));
             return;
         }
         String pcId = found.get().pcId();
         Optional<String> opener = store.revealJoin(pcId, m.requestId(), deviceId);
         if (opener.isEmpty()) {
-            socket.send(new RelayMessage.AccountError("join-reveal", "bad-state"));
+            socket.send(new RelayMessage.AccountError("join-reveal", "bad-state", m.requestId()));
             return;
         }
         Opened entry;
@@ -563,40 +564,40 @@ final class AccountHub implements AutoCloseable {
         String uid = socket.uid;
         String deviceId = socket.deviceId;
         if (deviceId == null) {
-            socket.send(new RelayMessage.AccountError(of, "no-device"));
+            socket.send(new RelayMessage.AccountError(of, "no-device", requestId));
             return;
         }
         Optional<Store.JoinRow> found = store.joinOf(uid, requestId);
         if (found.isEmpty()) {
-            socket.send(new RelayMessage.AccountError(of, "unknown-request"));
+            socket.send(new RelayMessage.AccountError(of, "unknown-request", requestId));
             return;
         }
         Store.JoinRow request = found.get();
         if (request.deviceId().equals(deviceId)) {
-            socket.send(new RelayMessage.AccountError(of, "self"));
+            socket.send(new RelayMessage.AccountError(of, "self", requestId));
             return;
         }
         if (!store.isApproved(request.pcId(), deviceId)) {
-            socket.send(new RelayMessage.AccountError(of, "not-approved"));
+            socket.send(new RelayMessage.AccountError(of, "not-approved", requestId));
             return;
         }
         Opened opener = openerOf(requestId);
         if (opener == null || opener.socket() != socket) {
-            socket.send(new RelayMessage.AccountError(of, "not-opener"));
+            socket.send(new RelayMessage.AccountError(of, "not-opener", requestId));
             return;
         }
         if (sealed != null && !request.revealed()) {
-            socket.send(new RelayMessage.AccountError(of, "bad-state"));
+            socket.send(new RelayMessage.AccountError(of, "bad-state", requestId));
             return;
         }
         // The approver holds the pairing the PC is about to drop; the request stays, to answer after the re-key.
         if (store.rekeyDue(request.pcId())) {
-            socket.send(new RelayMessage.AccountError(of, "rekey-due"));
+            socket.send(new RelayMessage.AccountError(of, "rekey-due", requestId));
             return;
         }
         Optional<String> answered = store.answerJoin(request.pcId(), requestId, deviceId, sealed != null);
         if (answered.isEmpty()) {
-            socket.send(new RelayMessage.AccountError(of, "expired"));
+            socket.send(new RelayMessage.AccountError(of, "expired", requestId));
             return;
         }
         forgetOpener(requestId);
@@ -830,9 +831,14 @@ final class AccountHub implements AutoCloseable {
      * queue, it is answered {@code error} {@code busy}; a store failure is answered {@code error} {@code failed}.
      */
     private void run(AccountSocket socket, String of, Runnable task) {
+        run(socket, of, null, task);
+    }
+
+    /** As {@link #run(AccountSocket, String, Runnable)}; its errors name {@code requestId} when not null. */
+    private void run(AccountSocket socket, String of, String requestId, Runnable task) {
         if (socket.inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
             socket.inFlight.decrementAndGet();
-            socket.send(new RelayMessage.AccountError(of, "busy"));
+            socket.send(new RelayMessage.AccountError(of, "busy", requestId));
             return;
         }
         boolean queued = work.submit(socket.key, () -> {
@@ -841,7 +847,7 @@ final class AccountHub implements AutoCloseable {
                 task.run();
             } catch (RuntimeException e) {
                 RelayServer.log("account-failed", Map.of("of", of, "error", e.getClass().getSimpleName()));
-                socket.send(new RelayMessage.AccountError(of, "failed"));
+                socket.send(new RelayMessage.AccountError(of, "failed", requestId));
             } finally {
                 socket.inFlight.decrementAndGet();
             }
@@ -849,7 +855,7 @@ final class AccountHub implements AutoCloseable {
         if (!queued) {
             socket.inFlight.decrementAndGet();
             RelayServer.log("account-refused", Map.of("of", of, "reason", "store queue full"));
-            socket.send(new RelayMessage.AccountError(of, "busy"));
+            socket.send(new RelayMessage.AccountError(of, "busy", requestId));
         }
     }
 

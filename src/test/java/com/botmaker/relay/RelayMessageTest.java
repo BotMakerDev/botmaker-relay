@@ -209,6 +209,8 @@ class RelayMessageTest {
                 new RelayMessage.JoinReveal("r", KEY).json());
         assertEquals("{\"type\":\"error\",\"v\":1,\"of\":\"join-open\",\"reason\":\"taken\"}",
                 new RelayMessage.AccountError("join-open", "taken").json());
+        assertEquals("{\"type\":\"error\",\"v\":1,\"of\":\"join-open\",\"reason\":\"taken\",\"requestId\":\"r\"}",
+                new RelayMessage.AccountError("join-open", "taken", "r").json());
         assertEquals("{\"type\":\"pairing\",\"v\":1,\"pcId\":\"p\",\"sealed\":\"AQI\",\"stamp\":\"" + STAMP + "\"}",
                 new RelayMessage.Pairing("p", new byte[]{1, 2}).json());
         assertEquals("{\"type\":\"join-refused\",\"v\":1,\"pcId\":\"p\"}", new RelayMessage.JoinRefused("p").json());
