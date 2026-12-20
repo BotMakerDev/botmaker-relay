@@ -392,6 +392,11 @@ final class AccountHub implements AutoCloseable {
             socket.send(new RelayMessage.AccountError(of, "not-approved"));
             return;
         }
+        // The approver holds the pairing the PC is about to drop; the request stays, to answer after the re-key.
+        if (store.rekeyDue(request.pcId())) {
+            socket.send(new RelayMessage.AccountError(of, "rekey-due"));
+            return;
+        }
         Optional<String> answered = store.answerJoin(request.pcId(), requestId, sealed != null);
         if (answered.isEmpty()) {
             socket.send(new RelayMessage.AccountError(of, "expired"));

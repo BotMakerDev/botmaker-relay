@@ -490,6 +490,29 @@ class AccountSocketTest {
     }
 
     @Test
+    void phoneApproveWhileRekeyDueRefused() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone joiner = device("uid-a", "joiner");
+        String requestId = join(joiner, pc, approver);
+        String gone = store.addDevice("uid-a", keys().pub, "gone").orElseThrow();
+        store.approve(pc.id, gone);
+        store.removeDevice("uid-a", gone);           // the PC must re-key: the approver's pairing is about to die
+
+        approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        JsonNode error = node(approver.peer.nextText());
+        assertEquals("error", error.get("type").asText());
+        assertEquals("approve", error.get("of").asText());
+        assertEquals("rekey-due", error.get("reason").asText());
+        approver.peer.text(msg("refuse", "requestId", requestId));
+        assertEquals("rekey-due", node(approver.peer.nextText()).get("reason").asText());
+        assertFalse(store.isApproved(pc.id, joiner.id));
+        assertEquals(List.of(), store.sealedFor("uid-a", joiner.id), "nothing stored");
+        assertTrue(store.joinOf("uid-a", requestId).isPresent(), "the request stays, to answer after the re-key");
+    }
+
+    @Test
     void selfApprovalRefused() throws Exception {
         Pc pc = pc("uid-a", "Desk");
         Phone phone = device("uid-a", "phone");
