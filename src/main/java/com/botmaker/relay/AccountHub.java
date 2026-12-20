@@ -770,15 +770,13 @@ final class AccountHub implements AutoCloseable {
     }
 
     /**
-     * One of the account's devices removes one of the account's devices (itself too): the store drops it and marks its
-     * PCs for re-keying, and its account sockets close at once.
+     * A signed-in socket removes one of its account's devices (itself too, if it is one): the store drops it and marks
+     * its PCs for re-keying, and its account sockets close at once. The socket need not be a device (Studio on the PC
+     * signs in without one): the token's uid scopes the removal either way, and the account could register a device
+     * to remove anyway, so this gives no new power.
      */
     private void removeDevice(AccountSocket socket, String target) {
         String uid = socket.uid;
-        if (socket.deviceId == null) {
-            socket.send(new RelayMessage.AccountError("remove-device", "no-device"));
-            return;
-        }
         if (!owns(uid, target)) {
             socket.send(new RelayMessage.AccountError("remove-device", "unknown-device"));
             return;

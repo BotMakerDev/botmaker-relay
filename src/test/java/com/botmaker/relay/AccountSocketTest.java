@@ -302,6 +302,32 @@ class AccountSocketTest {
     }
 
     @Test
+    void removeDeviceFromSocketWithoutDevice() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone kept = device("uid-a", "kept");
+        Phone target = device("uid-a", "target");
+        store.approve(pc.id, kept.id);
+        store.approve(pc.id, target.id);
+        Peer studio = signedIn("uid-a");                     // signed in, never a device (Studio on the PC)
+
+        studio.text(msg("remove-device", "deviceId", target.id));
+        JsonNode list = node(studio.nextText());
+        assertEquals("devices", list.get("type").asText(), list.toString());
+        assertEquals(1, list.get("list").size());
+        assertEquals(kept.id, list.get("list").get(0).get("deviceId").asText());
+        target.peer.awaitClose();
+        assertTrue(store.rekeyDue(pc.id), "its PC must re-key");
+        assertEquals("rekey-due", type(pc.control.nextText()));
+        assertEquals(List.of(kept.id), store.devicesOf("uid-a").stream().map(Store.DeviceRow::deviceId).toList());
+
+        // Another account's device is still refused.
+        Phone theirs = device("uid-b", "theirs");
+        studio.text(msg("remove-device", "deviceId", theirs.id));
+        assertReason(studio.nextText(), "remove-device", "unknown-device");
+        assertEquals(1, store.devicesOf("uid-b").size());
+    }
+
+    @Test
     void deleteAccountNeedsAFreshSignIn() throws Exception {
         Phone phone = device("uid-a", "one");
         clock.advance(Duration.ofMinutes(6));                // signed in 2 min before T0: now 8 min ago
@@ -488,12 +514,10 @@ class AccountSocketTest {
         assertError(posing.nextText(), "approve");
         posing.text(msg("refuse", "requestId", requestId));
         assertError(posing.nextText(), "refuse");
-        posing.text(msg("remove-device", "deviceId", joiner.id));
-        assertError(posing.nextText(), "remove-device");
         posing.text(msg("pairing-ack", "pcId", pc.id, "stamp", b64(bytes(16))));
         assertError(posing.nextText(), "pairing-ack");
         assertFalse(store.isApproved(pc.id, joiner.id));
-        assertEquals(2, store.devicesOf("uid-a").size(), "nothing removed");
+        // remove-device needs no proved device (any signed-in socket of the account may remove one).
 
         openAndReveal(approved.peer, requestId, joiner.peer);
         approved.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
