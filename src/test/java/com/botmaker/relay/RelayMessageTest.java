@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -75,6 +76,70 @@ class RelayMessageTest {
                 "17 bytes");
         assertTrue(RelayMessage.parse("{\"type\":\"hello\",\"v\":1,\"salt\":\"AAECAwQFBgcICQoLDA0OD/\"}").isEmpty(),
                 "base64, not base64url");
+    }
+
+    private static final String ID = "abcdefghijklmnopqrstuvwxyz";
+    private static final String KEY = "AAECAwQFBgcICQoLDA0ODw";
+
+    @Test
+    void accountMessagesFromThePhoneParseAndWriteBackExactly() {
+        for (String json : List.of(
+                "{\"type\":\"auth\",\"v\":1,\"idToken\":\"a.b.c\"}",
+                "{\"type\":\"token\",\"v\":1,\"idToken\":\"a.b.c\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"Pixel 8\"}",
+                "{\"type\":\"hello-device\",\"v\":1,\"deviceId\":\"" + ID + "\"}",
+                "{\"type\":\"pcs\",\"v\":1}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "\"}",
+                "{\"type\":\"approve\",\"v\":1,\"requestId\":\"" + ID + "\",\"sealed\":\"" + KEY + "\"}",
+                "{\"type\":\"refuse\",\"v\":1,\"requestId\":\"" + ID + "\"}",
+                "{\"type\":\"devices\",\"v\":1}",
+                "{\"type\":\"remove-device\",\"v\":1,\"deviceId\":\"" + ID + "\"}",
+                "{\"type\":\"delete-account\",\"v\":1}")) {
+            Optional<RelayMessage> parsed = RelayMessage.parse(json);
+            assertTrue(parsed.isPresent(), json);
+            assertEquals(json, parsed.get().json());
+        }
+    }
+
+    @Test
+    void accountMessagesWithBadFieldsAreRejected() {
+        for (String json : List.of(
+                "{\"type\":\"auth\",\"v\":1}",
+                "{\"type\":\"hello-device\",\"v\":1,\"deviceId\":\"ABC\"}",
+                "{\"type\":\"join\",\"v\":1,\"pcId\":\"" + ID + "x\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "=\",\"name\":\"P\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"a+b/\",\"name\":\"P\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"a\\nb\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + KEY + "\",\"name\":\"" + "x".repeat(65) + "\"}",
+                "{\"type\":\"register-device\",\"v\":1,\"publicKey\":\"" + "A".repeat(400) + "\",\"name\":\"P\"}",
+                "{\"type\":\"approve\",\"v\":1,\"requestId\":\"" + ID + "\"}",
+                "{\"type\":\"approve\",\"v\":1,\"requestId\":\"" + ID + "\",\"sealed\":\"" + "A".repeat(6000) + "\"}",
+                "{\"type\":\"remove-device\",\"v\":1}")) {
+            assertTrue(RelayMessage.parse(json).isEmpty(), json);
+        }
+    }
+
+    @Test
+    void accountMessagesToThePhoneWriteTheirJson() {
+        assertEquals("{\"type\":\"device\",\"v\":1,\"deviceId\":\"d\"}", new RelayMessage.Device("d").json());
+        assertEquals("{\"type\":\"pcs\",\"v\":1,\"list\":[{\"pcId\":\"p\",\"name\":\"Desk\",\"online\":true,"
+                        + "\"approved\":false}]}",
+                new RelayMessage.PcList(List.of(new RelayMessage.PcList.Entry("p", "Desk", true, false))).json());
+        assertEquals("{\"type\":\"join-pending\",\"v\":1,\"requestId\":\"r\",\"pcId\":\"p\"}",
+                new RelayMessage.JoinPending("r", "p").json());
+        assertEquals("{\"type\":\"join-request\",\"v\":1,\"requestId\":\"r\",\"pcId\":\"p\",\"deviceId\":\"d\","
+                        + "\"deviceName\":\"Pixel\",\"publicKey\":\"AQI\"}",
+                new RelayMessage.JoinRequest("r", "p", "d", "Pixel", new byte[]{1, 2}).json());
+        assertEquals("{\"type\":\"pairing\",\"v\":1,\"pcId\":\"p\",\"sealed\":\"AQI\"}",
+                new RelayMessage.Pairing("p", new byte[]{1, 2}).json());
+        assertEquals("{\"type\":\"join-refused\",\"v\":1,\"pcId\":\"p\"}", new RelayMessage.JoinRefused("p").json());
+        assertEquals("{\"type\":\"devices\",\"v\":1,\"list\":[{\"deviceId\":\"d\",\"name\":\"Pixel\","
+                        + "\"lastSeen\":\"2026-12-20T10:00:00Z\"}]}",
+                new RelayMessage.DeviceList(List.of(new RelayMessage.DeviceList.Entry("d", "Pixel",
+                        java.time.Instant.parse("2026-12-20T10:00:00Z")))).json());
+        assertEquals("{\"type\":\"error\",\"v\":1,\"of\":\"join\",\"reason\":\"refused\"}",
+                new RelayMessage.AccountError("join", "refused").json());
     }
 
     @Test

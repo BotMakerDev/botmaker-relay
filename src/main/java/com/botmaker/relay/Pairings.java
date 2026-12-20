@@ -284,6 +284,23 @@ final class Pairings implements AutoCloseable {
         phone.sendText(new RelayMessage.Paired("").json());
     }
 
+    /** True when the PC's control socket is open. */
+    synchronized boolean online(String pcId) {
+        return links.containsKey(pcId);
+    }
+
+    /**
+     * Sends a relay message to the PC's control socket, if open; bounded like its other answers, so a PC that never
+     * reads is closed rather than piling them up.
+     */
+    void toPc(String pcId, RelayMessage message) {
+        PcLink link;
+        synchronized (this) {
+            link = links.get(pcId);
+        }
+        if (link != null) link.answer(message);
+    }
+
     /** The PC asked to wake its phones. */
     void wake(PcLink link) {
         waker.wake(link.pcId);

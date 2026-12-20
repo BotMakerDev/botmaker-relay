@@ -147,6 +147,208 @@ public sealed interface RelayMessage {
         }
     }
 
+    // ---- The account socket ({@code /relay/account}). Byte fields are base64url without padding; ids are 26
+    // characters of lowercase base32, like a pcId. The phone's messages are parsed; the relay's are only written.
+
+    /** Phone to relay, first message: the Firebase ID token that proves the account. */
+    record Auth(String idToken) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("auth", "idToken", idToken);
+        }
+    }
+
+    /** Phone to relay: a fresh ID token of the same account (every 50 minutes). */
+    record Token(String idToken) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("token", "idToken", idToken);
+        }
+    }
+
+    /** Phone to relay: add this phone to the account as a new device ({@code publicKey} base64url). */
+    record RegisterDevice(String publicKey, String name) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("register-device");
+            out.put("publicKey", publicKey);
+            out.put("name", name);
+            return out.toString();
+        }
+    }
+
+    /** Phone to relay: this socket is the account's device {@code deviceId}. */
+    record HelloDevice(String deviceId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("hello-device", "deviceId", deviceId);
+        }
+    }
+
+    /** Phone to relay: list the account's PCs. The relay answers with a {@link PcList}. */
+    record Pcs() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("pcs", null, null);
+        }
+    }
+
+    /** Phone to relay: ask to join one of the account's PCs. */
+    record Join(String pcId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("join", "pcId", pcId);
+        }
+    }
+
+    /** Phone to relay: approve a join request, with the pairing sealed to the requester's key (base64url). */
+    record Approve(String requestId, String sealed) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("approve");
+            out.put("requestId", requestId);
+            out.put("sealed", sealed);
+            return out.toString();
+        }
+    }
+
+    /** Phone to relay: refuse a join request. */
+    record Refuse(String requestId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("refuse", "requestId", requestId);
+        }
+    }
+
+    /** Phone to relay: list the account's devices. The relay answers with a {@link DeviceList}. */
+    record Devices() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("devices", null, null);
+        }
+    }
+
+    /** Phone to relay: remove one of the account's devices. */
+    record RemoveDevice(String deviceId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("remove-device", "deviceId", deviceId);
+        }
+    }
+
+    /** Phone to relay: delete the account and everything the relay keeps for it. */
+    record DeleteAccount() implements RelayMessage {
+        @Override
+        public String json() {
+            return write("delete-account", null, null);
+        }
+    }
+
+    /** Relay to phone: the id of the device just registered. */
+    record Device(String deviceId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("device", "deviceId", deviceId);
+        }
+    }
+
+    /** Relay to phone: the account's PCs; {@code approved} is about the asking device. */
+    record PcList(java.util.List<Entry> list) implements RelayMessage {
+        public record Entry(String pcId, String name, boolean online, boolean approved) {
+        }
+
+        @Override
+        public String json() {
+            ObjectNode out = start("pcs");
+            var array = out.putArray("list");
+            for (Entry e : list) {
+                array.addObject().put("pcId", e.pcId()).put("name", e.name()).put("online", e.online())
+                        .put("approved", e.approved());
+            }
+            return out.toString();
+        }
+    }
+
+    /** Relay to the asking phone: its join request is stored and waits for an answer. */
+    record JoinPending(String requestId, String pcId) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("join-pending");
+            out.put("requestId", requestId);
+            out.put("pcId", pcId);
+            return out.toString();
+        }
+    }
+
+    /** Relay to the PC and the account's approved devices for it: a device asks to join. */
+    record JoinRequest(String requestId, String pcId, String deviceId, String deviceName, byte[] publicKey)
+            implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("join-request");
+            out.put("requestId", requestId);
+            out.put("pcId", pcId);
+            out.put("deviceId", deviceId);
+            out.put("deviceName", deviceName);
+            out.put("publicKey", base64(publicKey));
+            return out.toString();
+        }
+    }
+
+    /** Relay to the device it is sealed to: a pairing (a join answered, or one waiting since it was offline). */
+    record Pairing(String pcId, byte[] sealed) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("pairing");
+            out.put("pcId", pcId);
+            out.put("sealed", base64(sealed));
+            return out.toString();
+        }
+    }
+
+    /** Relay to the asking phone, if connected: its join request was refused. */
+    record JoinRefused(String pcId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("join-refused", "pcId", pcId);
+        }
+    }
+
+    /** Relay to phone: the account's devices. */
+    record DeviceList(java.util.List<Entry> list) implements RelayMessage {
+        public record Entry(String deviceId, String name, java.time.Instant lastSeen) {
+        }
+
+        @Override
+        public String json() {
+            ObjectNode out = start("devices");
+            var array = out.putArray("list");
+            for (Entry e : list) {
+                array.addObject().put("deviceId", e.deviceId()).put("name", e.name())
+                        .put("lastSeen", e.lastSeen().toString());
+            }
+            return out.toString();
+        }
+    }
+
+    /** Relay to phone: the message of type {@code of} was not done, for {@code reason} (one word, no detail). */
+    record AccountError(String of, String reason) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("error");
+            out.put("of", of);
+            out.put("reason", reason);
+            return out.toString();
+        }
+    }
+
+    /** A device name's cap, in characters. */
+    int MAX_DEVICE_NAME = 64;
+    /** A device public key's cap, in base64url characters (a P-256 point is 87; room for other curves). */
+    int MAX_PUBLIC_KEY = 256;
+    /** A sealed pairing's cap, in base64url characters (a pairing is a few hundred bytes). */
+    int MAX_SEALED = 4096;
+
     /** Reads one message. Empty when the text is not a valid message of version 1. */
     static Optional<RelayMessage> parse(String json) {
         if (json == null) return Optional.empty();
@@ -177,8 +379,75 @@ public sealed interface RelayMessage {
             case "push-ack" -> text(node, "of").map(PushAck::new);
             case "push-nack" -> text(node, "of").map(PushNack::new);
             case "hello" -> text(node, "salt").filter(RelayMessage::isSalt).map(Hello::new);
+            case "auth" -> text(node, "idToken").map(Auth::new);
+            case "token" -> text(node, "idToken").map(Token::new);
+            case "register-device" -> registerDevice(node);
+            case "hello-device" -> id(node, "deviceId").map(HelloDevice::new);
+            case "pcs" -> Optional.of(new Pcs());
+            case "join" -> id(node, "pcId").map(Join::new);
+            case "approve" -> approve(node);
+            case "refuse" -> id(node, "requestId").map(Refuse::new);
+            case "devices" -> Optional.of(new Devices());
+            case "remove-device" -> id(node, "deviceId").map(RemoveDevice::new);
+            case "delete-account" -> Optional.of(new DeleteAccount());
             default -> Optional.empty();
         };
+    }
+
+    private static Optional<RelayMessage> registerDevice(JsonNode node) {
+        Optional<String> key = text(node, "publicKey").filter(k -> isBase64Url(k, MAX_PUBLIC_KEY));
+        Optional<String> name = text(node, "name").filter(RelayMessage::isDeviceName);
+        if (key.isEmpty() || name.isEmpty()) return Optional.empty();
+        return Optional.of(new RegisterDevice(key.get(), name.get()));
+    }
+
+    private static Optional<RelayMessage> approve(JsonNode node) {
+        Optional<String> requestId = id(node, "requestId");
+        Optional<String> sealed = text(node, "sealed").filter(s -> isBase64Url(s, MAX_SEALED));
+        if (requestId.isEmpty() || sealed.isEmpty()) return Optional.empty();
+        return Optional.of(new Approve(requestId.get(), sealed.get()));
+    }
+
+    /** An id field: 26 characters of lowercase base32, the form {@link Ids} makes. */
+    private static Optional<String> id(JsonNode node, String field) {
+        return text(node, field).filter(v -> v.length() == 26 && v.chars().allMatch(c -> c >= 'a' && c <= 'z'
+                || c >= '2' && c <= '7'));
+    }
+
+    /** Base64url without padding, at most {@code max} characters, and decodable. */
+    private static boolean isBase64Url(String value, int max) {
+        if (value.length() > max || !value.chars().allMatch(c -> c < 128 && Character.isLetterOrDigit(c)
+                || c == '-' || c == '_')) {
+            return false;
+        }
+        try {
+            Base64.getUrlDecoder().decode(value);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** 1 to {@link #MAX_DEVICE_NAME} characters, none of them a control character. */
+    private static boolean isDeviceName(String name) {
+        return name.length() <= MAX_DEVICE_NAME && !name.isBlank()
+                && name.codePoints().noneMatch(Character::isISOControl);
+    }
+
+    /** The bytes of a base64url field {@link #parse} accepted. */
+    static byte[] bytes(String base64Url) {
+        return Base64.getUrlDecoder().decode(base64Url);
+    }
+
+    private static String base64(byte[] bytes) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private static ObjectNode start(String type) {
+        ObjectNode out = Codec.MAPPER.createObjectNode();
+        out.put("type", type);
+        out.put("v", VERSION);
+        return out;
     }
 
     /** {@code connId} is optional (the relay's {@code paired} to a phone has none), but a string when present. */

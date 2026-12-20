@@ -3,6 +3,7 @@
 
 package com.botmaker.relay;
 
+import com.botmaker.relay.auth.IdTokens;
 import com.botmaker.relay.push.NoPush;
 import com.botmaker.relay.push.PushSender;
 import com.botmaker.relay.store.Store;
@@ -36,6 +37,8 @@ import java.util.concurrent.TimeUnit;
  * The relay's one embedded Jetty instance. It binds {@code 127.0.0.1} only: the public side is a reverse proxy
  * (Cloudflare Tunnel, Caddy) on the same machine. It answers {@code GET /health} and {@code POST /relay/register},
  * and upgrades the PC and phone sockets ({@link Pairings}); {@code /p/*} is the Pilot web app ({@link WebApp}).
+ * With a Firebase project id it also upgrades {@code /relay/account} ({@link AccountHub}); without one that path is
+ * a 404.
  * A daily task deletes the PCs unseen for 90 days.
  */
 public final class RelayServer implements AutoCloseable {
@@ -58,6 +61,8 @@ public final class RelayServer implements AutoCloseable {
     private ServerConnector connector;
     private ScheduledExecutorService cleaner;
     private Pairings pairings;
+    private final IdTokens tokens;
+    private AccountHub accounts;
 
     /** A relay that sends no push ({@link NoPush}). */
     public RelayServer(RelayConfig config, Store store) {
@@ -93,6 +98,16 @@ public final class RelayServer implements AutoCloseable {
      */
     RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing, Pairings.Caps caps,
                 PushSender push, Executor pushExecutor) {
+        this(config, store, clock, timing, caps, push, pushExecutor, null);
+    }
+
+    /**
+     * As above, with the ID-token checker the account socket uses; null means Google's keys
+     * ({@link IdTokens#remote}). Unused when the config has no Firebase project id: accounts are off.
+     */
+    RelayServer(RelayConfig config, Store store, Clock clock, Pairings.Timing timing, Pairings.Caps caps,
+                PushSender push, Executor pushExecutor, IdTokens tokens) {
+        this.tokens = tokens;
         this.config = config;
         this.store = store;
         this.clock = clock;
@@ -122,13 +137,22 @@ public final class RelayServer implements AutoCloseable {
         ExecutorService ownPool = pushExecutor == null ? newPushPool() : null;
         Waker waker = new Waker(store, push, clock, pushExecutor == null ? ownPool : pushExecutor);
         Pairings made = new Pairings(store, waker, clock, timing, caps, config.trustedProxy());
-        WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, made::configure);
+        String projectId = config.firebaseProjectId();
+        AccountHub hub = projectId == null ? null : new AccountHub(store, made,
+                tokens != null ? tokens : IdTokens.remote(projectId, clock), clock, config.trustedProxy());
+        log(hub == null ? "accounts-disabled" : "accounts-enabled",
+                hub == null ? Map.of("reason", "RELAY_FIREBASE_PROJECT_ID is not set") : Map.of());
+        WebSocketUpgradeHandler sockets = WebSocketUpgradeHandler.from(built, container -> {
+            made.configure(container);
+            if (hub != null) hub.configure(container);
+        });
         sockets.setHandler(new Router(web));
         built.setHandler(sockets);
         try {
             built.start();
         } catch (Exception e) {
             made.close();
+            if (hub != null) hub.close();
             if (ownPool != null) ownPool.shutdownNow();
             try {
                 built.stop();
@@ -140,6 +164,7 @@ public final class RelayServer implements AutoCloseable {
         server = built;
         connector = bound;
         pairings = made;
+        accounts = hub;
         ownPushExecutor = ownPool;
         cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-cleanup");
@@ -167,6 +192,11 @@ public final class RelayServer implements AutoCloseable {
         return pairings;
     }
 
+    /** The live account sockets, for tests; null when stopped or when accounts are off. */
+    synchronized AccountHub accounts() {
+        return accounts;
+    }
+
     /** The port actually bound. */
     public synchronized int port() {
         if (connector == null) throw new IllegalStateException("The relay is not started");
@@ -179,14 +209,17 @@ public final class RelayServer implements AutoCloseable {
         Server stopping = server;
         ScheduledExecutorService stoppingCleaner = cleaner;
         Pairings stoppingPairings = pairings;
+        AccountHub stoppingAccounts = accounts;
         ExecutorService stoppingPush = ownPushExecutor;
         ownPushExecutor = null;
+        accounts = null;
         server = null;
         connector = null;
         cleaner = null;
         pairings = null;
         stoppingCleaner.shutdownNow();
         stoppingPairings.close();
+        if (stoppingAccounts != null) stoppingAccounts.close();
         if (stoppingPush != null) stoppingPush.shutdownNow();
         stopping.stop();
         log("stop", Map.of());

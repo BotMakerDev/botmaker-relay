@@ -1,0 +1,494 @@
+// SPDX-FileCopyrightText: 2026 LiQiyeDev
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.botmaker.relay;
+
+import com.botmaker.relay.PairingsTest.Peer;
+import com.botmaker.relay.auth.IdTokens;
+import com.botmaker.relay.store.MemoryStore;
+import com.botmaker.relay.store.Store;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import org.eclipse.jetty.websocket.api.StatusCode;
+import org.eclipse.jetty.websocket.api.exceptions.UpgradeException;
+import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
+import org.eclipse.jetty.websocket.client.WebSocketClient;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.Date;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+/** The account socket end to end: fake phones and a fake PC talk to a real relay that checks locally signed tokens. */
+class AccountSocketTest {
+
+    private static final String PROJECT = "botmaker-pilot";
+    private static final Instant T0 = Instant.parse("2026-12-20T10:00:00Z");
+    private static final Pairings.Timing TIMING =
+            new Pairings.Timing(Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofHours(1));
+
+    private static RSAKey signingKey;
+
+    private final ObjectMapper json = new ObjectMapper();
+    private final Random random = new Random(11);
+    private MutableClock clock;
+    private Store store;
+    private RelayServer server;
+    private WebSocketClient client;
+
+    @BeforeAll
+    static void keys() throws JOSEException {
+        signingKey = new RSAKeyGenerator(2048).keyID("kid-1").generate();
+    }
+
+    @BeforeEach
+    void start() throws Exception {
+        clock = new MutableClock(T0);
+        store = new MemoryStore(clock);
+        client = new WebSocketClient();
+        client.setIdleTimeout(Duration.ofMinutes(5));
+        client.start();
+        server = relay(PROJECT);
+        server.start();
+    }
+
+    private RelayServer relay(String projectId) {
+        IdTokens tokens = new IdTokens(PROJECT, new ImmutableJWKSet<SecurityContext>(
+                new JWKSet(signingKey.toPublicJWK())), clock);
+        return new RelayServer(new RelayConfig(0, "u", "u", Path.of("/p"), null, 150, "127.0.0.1", null, projectId),
+                store, clock, TIMING, Pairings.Caps.of(150), new RecordingPush(), Runnable::run, tokens);
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        client.stop();
+        server.close();
+    }
+
+    // ---- authentication and token lifetime
+
+    @Test
+    void firstMessageMustBeAuth() throws Exception {
+        Peer early = account();
+        early.text(msg("pcs"));
+        early.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, early.closeCode);
+
+        Peer forged = account();
+        forged.text(msg("auth", "idToken", "not.a.token"));
+        forged.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, forged.closeCode);
+
+        Peer silent = account();
+        clock.advance(Duration.ofSeconds(9));
+        server.accounts().sweep();
+        assertTrue(silent.got.isEmpty() && silent.closed.getCount() == 1, "still within 10 s");
+        clock.advance(Duration.ofSeconds(2));
+        server.accounts().sweep();
+        silent.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, silent.closeCode);
+
+        Peer good = signedIn("uid-a");
+        good.text(msg("pcs"));
+        assertEquals("pcs", type(good.nextText()));
+    }
+
+    @Test
+    void closesFiveMinutesAfterTokenExpiry() throws Exception {
+        Peer stale = signedIn("uid-a");
+        Peer refreshed = signedIn("uid-a");
+        Peer impostor = signedIn("uid-a");
+
+        clock.advance(Duration.ofMinutes(50));
+        refreshed.text(msg("token", "idToken", token("uid-a", clock.instant().plus(Duration.ofHours(1)))));
+        impostor.text(msg("token", "idToken", token("uid-b", clock.instant().plus(Duration.ofHours(1)))));
+        impostor.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, impostor.closeCode, "a token of another account");
+        server.accounts().flush();
+
+        clock.advance(Duration.ofMinutes(10 + 4));          // T0 + 1 h 4 min: the first token expired 4 min ago
+        server.accounts().sweep();
+        stale.text(msg("pcs"));
+        assertEquals("pcs", type(stale.nextText()), "open within the 5 minutes");
+
+        clock.advance(Duration.ofMinutes(2));
+        server.accounts().sweep();
+        stale.awaitClose();
+        refreshed.text(msg("pcs"));
+        assertEquals("pcs", type(refreshed.nextText()), "the fresh token keeps it open");
+        assertEquals(1, refreshed.closed.getCount());
+    }
+
+    @Test
+    void routedOnlyWhenAccountsAreOn() throws Exception {
+        server.close();
+        server = relay(null);
+        server.start();
+        try {
+            client.connect(new Peer(), new ClientUpgradeRequest(uri("/relay/account"))).get(5, TimeUnit.SECONDS);
+            fail("the account socket must not exist without a Firebase project");
+        } catch (ExecutionException e) {
+            assertEquals(404, assertInstanceOf(UpgradeException.class, e.getCause()).getResponseStatusCode());
+        }
+    }
+
+    @Test
+    void oversizeFrameClosesTheSocket() throws Exception {
+        Peer phone = signedIn("uid-a");
+        phone.text(msg("token", "idToken", "x".repeat(Pairings.MAX_TEXT + 1)));
+        phone.awaitClose();
+        assertEquals(StatusCode.MESSAGE_TOO_LARGE, phone.closeCode);
+    }
+
+    @Test
+    void rateLimited() throws Exception {
+        Peer phone = signedIn("uid-a");
+        for (int i = 0; i < MessageRate.BURST * 3; i++) phone.text(msg("devices"));
+        phone.awaitClose();
+        assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
+    }
+
+    // ---- devices
+
+    @Test
+    void registerDeviceAndListDevices() throws Exception {
+        Peer phone = signedIn("uid-a");
+        byte[] key = bytes(65);
+        phone.text(msg("register-device", "publicKey", b64(key), "name", "Pixel 8"));
+        JsonNode device = node(phone.nextText());
+        assertEquals("device", device.get("type").asText());
+        String deviceId = device.get("deviceId").asText();
+        List<Store.DeviceRow> rows = store.devicesOf("uid-a");
+        assertEquals(1, rows.size());
+        assertEquals(deviceId, rows.getFirst().deviceId());
+        assertArrayEquals(key, rows.getFirst().publicKey());
+
+        phone.text(msg("devices"));
+        JsonNode list = node(phone.nextText());
+        assertEquals("devices", list.get("type").asText());
+        assertEquals(deviceId, list.get("list").get(0).get("deviceId").asText());
+        assertEquals("Pixel 8", list.get("list").get(0).get("name").asText());
+    }
+
+    @Test
+    void cannotRemoveAnotherAccountsDevice() throws Exception {
+        Phone b = device("uid-b", "B phone");
+        Phone a = device("uid-a", "A phone");
+
+        a.peer.text(msg("remove-device", "deviceId", b.id));
+        assertError(a.peer.nextText(), "remove-device");
+        assertEquals(1, store.devicesOf("uid-b").size(), "B's device stays");
+        b.peer.text(msg("devices"));
+        assertEquals("devices", type(b.peer.nextText()), "B's socket stays open");
+
+        a.peer.text(msg("hello-device", "deviceId", b.id));
+        assertError(a.peer.nextText(), "hello-device");
+    }
+
+    @Test
+    void removeDeviceClosesItsAccountSocket() throws Exception {
+        Phone one = device("uid-a", "one");
+        Phone two = device("uid-a", "two");
+        one.peer.text(msg("remove-device", "deviceId", two.id));
+        two.peer.awaitClose();
+        JsonNode list = node(one.peer.nextText());
+        assertEquals("devices", list.get("type").asText());
+        assertEquals(1, list.get("list").size());
+        assertEquals(one.id, list.get("list").get(0).get("deviceId").asText());
+        assertEquals(List.of(one.id), store.devicesOf("uid-a").stream().map(Store.DeviceRow::deviceId).toList());
+    }
+
+    @Test
+    void deleteAccountClosesEverySocketOfTheAccount() throws Exception {
+        Phone one = device("uid-a", "one");
+        Phone two = device("uid-a", "two");
+        Phone other = device("uid-b", "other");
+        one.peer.text(msg("delete-account"));
+        one.peer.awaitClose();
+        two.peer.awaitClose();
+        assertTrue(store.devicesOf("uid-a").isEmpty());
+        other.peer.text(msg("devices"));
+        assertEquals("devices", type(other.peer.nextText()));
+    }
+
+    // ---- PCs and joining
+
+    @Test
+    void otherAccountsPcIsInvisibleAndUnjoinable() throws Exception {
+        Pc pcB = pc("uid-b", "B desk");
+        Phone a = device("uid-a", "A phone");
+
+        a.peer.text(msg("pcs"));
+        assertEquals(0, node(a.peer.nextText()).get("list").size(), "B's PC is not listed");
+        a.peer.text(msg("join", "pcId", pcB.id));
+        assertError(a.peer.nextText(), "join");
+
+        // B's own join is the first thing B's PC hears: A's never reached it.
+        Phone b = device("uid-b", "B phone");
+        b.peer.text(msg("pcs"));
+        JsonNode list = node(b.peer.nextText());
+        assertEquals(pcB.id, list.get("list").get(0).get("pcId").asText());
+        assertEquals("B desk", list.get("list").get(0).get("name").asText());
+        assertTrue(list.get("list").get(0).get("online").asBoolean());
+        assertFalse(list.get("list").get(0).get("approved").asBoolean());
+        b.peer.text(msg("join", "pcId", pcB.id));
+        assertEquals("join-pending", type(b.peer.nextText()));
+        JsonNode request = node(pcB.control.nextText());
+        assertEquals("join-request", request.get("type").asText());
+        assertEquals(b.id, request.get("deviceId").asText());
+    }
+
+    @Test
+    void joinFansOutToPcAndApprovedDevices() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approved = device("uid-a", "approved");
+        store.approve(pc.id, approved.id);
+        Phone bystander = device("uid-a", "bystander");
+        Phone other = device("uid-b", "other account");
+        Phone joiner = device("uid-a", "joiner");
+        byte[] joinerKey = store.devicesOf("uid-a").stream().filter(d -> d.deviceId().equals(joiner.id))
+                .findFirst().orElseThrow().publicKey();
+
+        joiner.peer.text(msg("join", "pcId", pc.id));
+        JsonNode pending = node(joiner.peer.nextText());
+        assertEquals("join-pending", pending.get("type").asText());
+        assertEquals(pc.id, pending.get("pcId").asText());
+        String requestId = pending.get("requestId").asText();
+
+        for (Peer to : List.of(pc.control, approved.peer)) {
+            JsonNode request = node(to.nextText());
+            assertEquals("join-request", request.get("type").asText());
+            assertEquals(requestId, request.get("requestId").asText());
+            assertEquals(pc.id, request.get("pcId").asText());
+            assertEquals(joiner.id, request.get("deviceId").asText());
+            assertEquals("joiner", request.get("deviceName").asText());
+            assertEquals(b64(joinerKey), request.get("publicKey").asText());
+        }
+        for (Phone quiet : List.of(bystander, other)) {
+            quiet.peer.text(msg("devices"));
+            assertEquals("devices", type(quiet.peer.nextText()), "nothing came before the sentinel");
+        }
+    }
+
+    @Test
+    void answerDeliversPairingToRequesterOnly() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Phone approver = device("uid-a", "approver");
+        store.approve(pc.id, approver.id);
+        Phone bystander = device("uid-a", "bystander");
+        Phone joiner = device("uid-a", "joiner");
+
+        String requestId = join(joiner, pc, approver);
+        byte[] sealed = bytes(120);
+        approver.peer.text(msg("approve", "requestId", requestId, "sealed", b64(sealed)));
+        JsonNode pairing = node(joiner.peer.nextText());
+        assertEquals("pairing", pairing.get("type").asText());
+        assertEquals(pc.id, pairing.get("pcId").asText());
+        assertEquals(b64(sealed), pairing.get("sealed").asText());
+        assertTrue(store.isApproved(pc.id, joiner.id));
+        assertTrue(store.takeSealed("uid-a", joiner.id).isEmpty(), "delivered, so deleted");
+        for (Phone quiet : List.of(bystander, approver)) {
+            quiet.peer.text(msg("devices"));
+            assertEquals("devices", type(quiet.peer.nextText()), "nothing came before the sentinel");
+        }
+
+        // A second answer to the same request is refused.
+        approver.peer.text(msg("refuse", "requestId", requestId));
+        assertError(approver.peer.nextText(), "refuse");
+
+        // Refused: the requester hears it live.
+        Phone second = device("uid-a", "second");
+        String refusedId = join(second, pc, approver, joiner);
+        approver.peer.text(msg("refuse", "requestId", refusedId));
+        JsonNode refused = node(second.peer.nextText());
+        assertEquals("join-refused", refused.get("type").asText());
+        assertEquals(pc.id, refused.get("pcId").asText());
+        assertFalse(store.isApproved(pc.id, second.id));
+    }
+
+    @Test
+    void cannotApproveAnotherAccountsRequest() throws Exception {
+        Pc pcB = pc("uid-b", "B desk");
+        Phone bApprover = device("uid-b", "B approver");
+        store.approve(pcB.id, bApprover.id);
+        Phone bJoiner = device("uid-b", "B joiner");
+        String requestId = join(bJoiner, pcB, bApprover);
+
+        Pc pcA = pc("uid-a", "A desk");
+        Phone a = device("uid-a", "A phone");
+        store.approve(pcA.id, a.id);
+        a.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertError(a.peer.nextText(), "approve");
+        a.peer.text(msg("refuse", "requestId", requestId));
+        assertError(a.peer.nextText(), "refuse");
+        assertFalse(store.isApproved(pcB.id, bJoiner.id));
+
+        // A device of the account that is not approved for the PC cannot answer either.
+        Phone bUnapproved = device("uid-b", "B unapproved");
+        bUnapproved.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertError(bUnapproved.peer.nextText(), "approve");
+
+        // The request is still there for B's approved device.
+        bApprover.peer.text(msg("approve", "requestId", requestId, "sealed", b64(bytes(40))));
+        assertEquals("pairing", type(bJoiner.peer.nextText()));
+    }
+
+    @Test
+    void helloDeviceDeliversWaitingSealedPairings() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        String deviceId = store.addDevice("uid-a", bytes(65), "Pixel");
+        store.approve(pc.id, deviceId);
+        byte[] sealed = bytes(90);
+        store.putSealed(pc.id, deviceId, sealed);
+
+        Peer phone = signedIn("uid-a");
+        phone.text(msg("hello-device", "deviceId", deviceId));
+        JsonNode pairing = node(phone.nextText());
+        assertEquals("pairing", pairing.get("type").asText());
+        assertEquals(pc.id, pairing.get("pcId").asText());
+        assertEquals(b64(sealed), pairing.get("sealed").asText());
+
+        Peer again = signedIn("uid-a");
+        again.text(msg("hello-device", "deviceId", deviceId));
+        again.text(msg("pcs"));
+        JsonNode pcs = node(again.nextText());
+        assertEquals("pcs", pcs.get("type").asText(), "taken once only");
+        assertTrue(pcs.get("list").get(0).get("approved").asBoolean());
+    }
+
+    // ---- helpers
+
+    private record Phone(Peer peer, String id) {
+    }
+
+    private record Pc(Peer control, String id) {
+    }
+
+    /** A signed-in phone with a new device registered. */
+    private Phone device(String uid, String name) throws Exception {
+        Peer peer = signedIn(uid);
+        peer.text(msg("register-device", "publicKey", b64(bytes(65)), "name", name));
+        JsonNode device = node(peer.nextText());
+        assertEquals("device", device.get("type").asText());
+        return new Phone(peer, device.get("deviceId").asText());
+    }
+
+    /** A registered PC owned by {@code uid}, its control socket open. */
+    private Pc pc(String uid, String name) throws Exception {
+        String pcId = Ids.pcId();
+        String secret = Ids.secret();
+        store.addPc(pcId, Ids.hash(secret));
+        assertTrue(store.claimPc(pcId, uid, name));
+        Peer control = new Peer();
+        ClientUpgradeRequest request = new ClientUpgradeRequest(uri("/relay/pc"));
+        request.setHeader("Authorization", "Bearer " + secret);
+        request.setHeader("X-Pc-Id", pcId);
+        client.connect(control, request).get(5, TimeUnit.SECONDS);
+        return new Pc(control, pcId);
+    }
+
+    /** {@code joiner} asks to join; the PC and every listed approved phone hear it. Answers the request id. */
+    private String join(Phone joiner, Pc pc, Phone... approved) throws Exception {
+        joiner.peer.text(msg("join", "pcId", pc.id));
+        JsonNode pending = node(joiner.peer.nextText());
+        assertEquals("join-pending", pending.get("type").asText());
+        String requestId = pending.get("requestId").asText();
+        assertEquals(requestId, node(pc.control.nextText()).get("requestId").asText());
+        for (Phone phone : approved) assertEquals(requestId, node(phone.peer.nextText()).get("requestId").asText());
+        return requestId;
+    }
+
+    private Peer signedIn(String uid) throws Exception {
+        Peer peer = account();
+        peer.text(msg("auth", "idToken", token(uid, clock.instant().plus(Duration.ofHours(1)))));
+        server.accounts().flush();
+        return peer;
+    }
+
+    private Peer account() throws Exception {
+        Peer peer = new Peer();
+        client.connect(peer, new ClientUpgradeRequest(uri("/relay/account"))).get(5, TimeUnit.SECONDS);
+        return peer;
+    }
+
+    private String token(String uid, Instant expires) throws JOSEException {
+        Instant now = clock.instant();
+        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+                .issuer("https://securetoken.google.com/" + PROJECT)
+                .audience(PROJECT)
+                .subject(uid)
+                .issueTime(Date.from(now.minusSeconds(60)))
+                .expirationTime(Date.from(expires))
+                .claim("auth_time", now.minusSeconds(120).getEpochSecond())
+                .build();
+        SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID("kid-1").build(), claims);
+        jwt.sign(new RSASSASigner(signingKey));
+        return jwt.serialize();
+    }
+
+    private void assertError(String text, String of) throws Exception {
+        JsonNode node = node(text);
+        assertEquals("error", node.get("type").asText(), text);
+        assertEquals(of, node.get("of").asText(), text);
+        assertNull(node.get("list"));
+    }
+
+    private String msg(String type, String... fields) {
+        var out = json.createObjectNode();
+        out.put("type", type);
+        out.put("v", 1);
+        for (int i = 0; i < fields.length; i += 2) out.put(fields[i], fields[i + 1]);
+        return out.toString();
+    }
+
+    private JsonNode node(String text) throws Exception {
+        return json.readTree(text);
+    }
+
+    private String type(String text) throws Exception {
+        return node(text).get("type").asText();
+    }
+
+    private byte[] bytes(int n) {
+        byte[] out = new byte[n];
+        random.nextBytes(out);
+        return out;
+    }
+
+    private static String b64(byte[] bytes) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private URI uri(String path) {
+        return URI.create("ws://127.0.0.1:" + server.port() + path);
+    }
+}
