@@ -32,17 +32,18 @@ jobs:
       # Testcontainers needs Docker, which ubuntu-latest has.
       - run: mvn -B verify
 
-  image:
-    needs: test
+  # The Pilot web app the image serves at /p/*: botmaker-pilot at the commit pinned in pilot.ref, so a relay
+  # tag always rebuilds the same web app. Move pilot.ref (one commit) to ship a newer web app.
+  # Built in its own job with a read-only token: `npm ci` runs third-party install scripts, which must never sit
+  # in the same job as the packages:write token (they could read it and push :stable, which the Pi deploys).
+  web:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      # The Pilot web app the image serves at /p/*: botmaker-pilot at the commit pinned in pilot.ref, so a relay
-      # tag always rebuilds the same web app. Move pilot.ref (one commit) to ship a newer web app.
+        with:
+          persist-credentials: false
       - id: pilot
         run: echo "ref=$(tr -d '[:space:]' < pilot.ref)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -50,13 +51,35 @@ jobs:
           repository: BotMakerDev/botmaker-pilot
           ref: ${{ steps.pilot.outputs.ref }}
           path: pilot
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: pilot/web/package-lock.json
-      - run: npm ci && npm run build
+      - run: npm ci --ignore-scripts && npm run build
         working-directory: pilot/web
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pilotweb
+          path: pilot/web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    needs: [test, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pilotweb
+          path: pilot/web/dist
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
