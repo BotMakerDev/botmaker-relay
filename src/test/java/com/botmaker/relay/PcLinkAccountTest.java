@@ -283,6 +283,7 @@ class PcLinkAccountTest {
 
         control.text(rekeyed(Map.of(kept, bytes(60))));
         eventually(() -> !store.rekeyDue(pc.id));
+        server.pairings().flushStore();       // the gate opens just after the mark clears, on the same store task
         Peer later = phone(pc.id);
         assertEquals("incoming", type(control.nextText()), "re-keyed: phones reach it again");
         assertEquals(1, later.closed.getCount());
@@ -385,6 +386,7 @@ class PcLinkAccountTest {
 
         pc.control.text(rekeyed(Map.of(remover.id, bytes(50))));
         eventually(() -> !store.rekeyDue(pc.id));
+        server.pairings().flushStore();       // the gate opens just after the mark clears, on the same store task
         phone(pc.id);
         assertEquals("incoming", type(pc.control.nextText()));
     }
