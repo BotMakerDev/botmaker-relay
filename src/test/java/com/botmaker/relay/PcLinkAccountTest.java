@@ -72,10 +72,15 @@ class PcLinkAccountTest {
         signingKey = new RSAKeyGenerator(2048).keyID("kid-1").generate();
     }
 
+    /** The store the relay runs on; {@link PcLinkAccountPostgresTest} runs every test again on PostgreSQL. */
+    Store newStore(MutableClock clock) throws Exception {
+        return new MemoryStore(clock);
+    }
+
     @BeforeEach
     void start() throws Exception {
         clock = new MutableClock(T0);
-        store = new MemoryStore(clock);
+        store = newStore(clock);
         client = new WebSocketClient();
         client.setIdleTimeout(Duration.ofMinutes(5));
         client.start();
