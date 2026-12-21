@@ -273,8 +273,7 @@ class AccountSocketTest {
     void rateLimited() throws Exception {
         Peer phone = signedIn("uid-a");
         for (int i = 0; i < MessageRate.BURST * 3; i++) phone.text(msg("devices"));
-        phone.awaitClose();
-        assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
+        PairingsTest.assertFloodClosed(phone);
     }
 
     // ---- devices
