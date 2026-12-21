@@ -236,4 +236,9 @@ public interface Store {
      * their devices.
      */
     int expire(Instant now);
+
+    /** Whether the database answers now, within a few seconds; for {@code /health}. Never throws. */
+    default boolean reachable() {
+        return true;
+    }
 }

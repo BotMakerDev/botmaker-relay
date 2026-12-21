@@ -11,8 +11,10 @@ Google's public signing keys. The project ID is public. `RELAY_FCM_KEY_FILE` is 
 and supplies push credentials only.
 
 With the project ID unset, QR pairing still works and the relay logs `accounts-disabled`.
-With it set, look for `accounts-enabled` at startup. The health endpoint alone does not
-confirm that sign-in works. Sign in on Studio and a phone, then check that the phone
+With it set, look for `accounts-enabled` at startup. `/health` answers
+`{"ok":…,"v":1,"db":…,"accounts":…,"keys":…}`: `ok` and `db` false when PostgreSQL does not answer, `accounts`
+whether the account socket is on, `keys` false while Google's signing keys cannot be fetched. It is cached for
+10 seconds and names no account. It still does not prove that a sign-in works end to end. Sign in on Studio and a phone, then check that the phone
 lists the PC. See [BotPilot privacy](https://botmakerhub.com/privacy/) for retention and deletion.
 
 ## Private account dashboard

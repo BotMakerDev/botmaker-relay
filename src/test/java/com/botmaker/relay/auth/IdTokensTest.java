@@ -15,6 +15,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.PlainJWT;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -82,6 +84,24 @@ class IdTokensTest {
         assertEquals(NOW.plusSeconds(3600), verified.expires());
         assertEquals(Instant.ofEpochSecond(NOW.minusSeconds(3600).getEpochSecond()), verified.authTime(),
                 "when the user last signed in");
+    }
+
+    @Test
+    void keysFailingUntilATokenIsCheckedAgain() throws Exception {
+        boolean[] down = {true};
+        JWKSource<SecurityContext> flaky = (selector, context) -> {
+            if (down[0]) throw new KeySourceException("unreachable");
+            return selector.select(new JWKSet(signingKey.toPublicJWK()));
+        };
+        IdTokens checker = new IdTokens(PROJECT, flaky, clock);
+        assertFalse(checker.keysFailing(), "no token yet");
+
+        assertTrue(checker.verify(sign(good().build())).isEmpty());
+        assertTrue(checker.keysFailing());
+
+        down[0] = false;
+        assertTrue(checker.verify(sign(good().build())).isPresent());
+        assertFalse(checker.keysFailing());
     }
 
     @Test

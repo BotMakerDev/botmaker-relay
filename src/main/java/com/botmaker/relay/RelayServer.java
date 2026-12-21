@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -44,7 +45,8 @@ import java.util.concurrent.TimeUnit;
 public final class RelayServer implements AutoCloseable {
 
     private static final String HOST = "127.0.0.1";
-    private static final byte[] HEALTH = "{\"ok\":true,\"v\":1}".getBytes(StandardCharsets.UTF_8);
+    /** How long one {@code /health} answer is reused, so a flood of probes never reaches the database. */
+    private static final Duration HEALTH_TTL = Duration.ofSeconds(10);
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration UNSEEN_LIMIT = Duration.ofDays(90);
 
@@ -63,6 +65,12 @@ public final class RelayServer implements AutoCloseable {
     private Pairings pairings;
     private final IdTokens tokens;
     private AccountHub accounts;
+    /** The token checker accounts use; null when accounts are off or the relay is stopped. */
+    private IdTokens liveTokens;
+    // Guarded by healthLock.
+    private final Object healthLock = new Object();
+    private byte[] health;
+    private Instant healthUntil = Instant.MIN;
 
     /** A relay that sends no push ({@link NoPush}). */
     public RelayServer(RelayConfig config, Store store) {
@@ -138,8 +146,9 @@ public final class RelayServer implements AutoCloseable {
         Waker waker = new Waker(store, push, clock, pushExecutor == null ? ownPool : pushExecutor);
         Pairings made = new Pairings(store, waker, clock, timing, caps, config.trustedProxy());
         String projectId = config.firebaseProjectId();
-        AccountHub hub = projectId == null ? null : new AccountHub(store, made,
-                tokens != null ? tokens : IdTokens.remote(projectId, clock), clock, config.trustedProxy());
+        IdTokens checker = projectId == null ? null : tokens != null ? tokens : IdTokens.remote(projectId, clock);
+        AccountHub hub = checker == null ? null
+                : new AccountHub(store, made, checker, clock, config.trustedProxy());
         made.accounts(hub);
         log(hub == null ? "accounts-disabled" : "accounts-enabled",
                 hub == null ? Map.of("reason", "RELAY_FIREBASE_PROJECT_ID is not set") : Map.of());
@@ -166,6 +175,7 @@ public final class RelayServer implements AutoCloseable {
         connector = bound;
         pairings = made;
         accounts = hub;
+        liveTokens = checker;
         ownPushExecutor = ownPool;
         cleaner = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-cleanup");
@@ -193,6 +203,36 @@ public final class RelayServer implements AutoCloseable {
         return pairings;
     }
 
+    /**
+     * The {@code /health} answer: {@code ok} false only when the database does not answer; {@code accounts} whether
+     * the account socket is on; {@code keys} false while Google's signing keys cannot be fetched (sign-ins fail).
+     * Reused for {@link #HEALTH_TTL}. Names no account, PC or count.
+     */
+    private byte[] health() {
+        IdTokens checker;
+        synchronized (this) {
+            checker = liveTokens;
+        }
+        synchronized (healthLock) {
+            Instant now = clock.instant();
+            if (health != null && now.isBefore(healthUntil)) return health;
+            boolean db = store.reachable();
+            Map<String, Object> answer = new LinkedHashMap<>();
+            answer.put("ok", db);
+            answer.put("v", 1);
+            answer.put("db", db);
+            answer.put("accounts", checker != null);
+            answer.put("keys", checker == null || !checker.keysFailing());
+            try {
+                health = JSON.writeValueAsBytes(answer);
+            } catch (JsonProcessingException e) {
+                health = "{\"ok\":false,\"v\":1}".getBytes(StandardCharsets.UTF_8);
+            }
+            healthUntil = now.plus(HEALTH_TTL);
+            return health;
+        }
+    }
+
     /** The live account sockets, for tests; null when stopped or when accounts are off. */
     synchronized AccountHub accounts() {
         return accounts;
@@ -214,6 +254,7 @@ public final class RelayServer implements AutoCloseable {
         ExecutorService stoppingPush = ownPushExecutor;
         ownPushExecutor = null;
         accounts = null;
+        liveTokens = null;
         server = null;
         connector = null;
         cleaner = null;
@@ -239,7 +280,7 @@ public final class RelayServer implements AutoCloseable {
     /** One JSON line on stdout: the event, then its fields. Never put a secret or a file's content in {@code fields}. */
     public static void log(String event, Map<String, ?> fields) {
         Map<String, Object> line = new LinkedHashMap<>();
-        line.put("ts", java.time.Instant.now().toString());
+        line.put("ts", Instant.now().toString());
         line.put("event", event);
         line.putAll(fields);
         try {
@@ -267,7 +308,7 @@ public final class RelayServer implements AutoCloseable {
             } else if ("GET".equals(request.getMethod()) && "/health".equals(path)) {
                 response.setStatus(HttpStatus.OK_200);
                 response.getHeaders().put(HttpHeader.CONTENT_TYPE, "application/json");
-                response.write(true, ByteBuffer.wrap(HEALTH), callback);
+                response.write(true, ByteBuffer.wrap(health()), callback);
             } else {
                 Response.writeError(request, response, callback, HttpStatus.NOT_FOUND_404);
             }

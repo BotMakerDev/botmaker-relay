@@ -36,6 +36,8 @@ public final class PostgresStore implements Store {
 
     /** A database that does not answer must not hold a request thread: seconds, as the pgjdbc properties take them. */
     static final int CONNECT_TIMEOUT_SECONDS = 5;
+    /** How long {@link #reachable()} waits for the database's answer once connected. */
+    private static final int PING_TIMEOUT_SECONDS = 2;
     static final int SOCKET_TIMEOUT_SECONDS = 15;
     /** Connections open at once, at most; a call past them waits up to {@link #CONNECT_TIMEOUT_SECONDS}. */
     static final int MAX_CONNECTIONS = 4;
@@ -198,6 +200,15 @@ public final class PostgresStore implements Store {
             throw new StoreException("Interrupted while waiting for a database connection", e);
         }
         return slots::release;
+    }
+
+    @Override
+    public boolean reachable() {
+        try (Slot slot = slot(); Connection c = connect()) {
+            return c.isValid(PING_TIMEOUT_SECONDS);
+        } catch (SQLException | StoreException e) {
+            return false;
+        }
     }
 
     private Connection connect() throws SQLException {

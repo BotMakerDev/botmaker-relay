@@ -4,9 +4,11 @@
 package com.botmaker.relay;
 
 import com.botmaker.relay.store.MemoryStore;
+import com.botmaker.relay.store.Store;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -44,10 +46,25 @@ class RelayServerTest {
 
             HttpResponse<String> health = get(server.port(), "/health");
             assertEquals(200, health.statusCode());
-            assertEquals("{\"ok\":true,\"v\":1}", health.body());
+            assertEquals("{\"ok\":true,\"v\":1,\"db\":true,\"accounts\":false,\"keys\":true}", health.body());
             assertTrue(health.headers().firstValue("Content-Type").orElse("").startsWith("application/json"));
 
             assertEquals(404, get(server.port(), "/nothing").statusCode());
+        }
+    }
+
+    @Test
+    void healthSaysWhenTheDatabaseDoesNotAnswer() throws Exception {
+        RelayConfig config = new RelayConfig(0, "jdbc:postgresql://localhost/relay", "relay",
+                Path.of("/run/secrets/db"), null, 150, "127.0.0.1");
+        Store memory = new MemoryStore(Clock.systemUTC());
+        Store down = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
+                (proxy, method, args) -> "reachable".equals(method.getName()) ? false : method.invoke(memory, args));
+        try (RelayServer server = new RelayServer(config, down)) {
+            server.start();
+            HttpResponse<String> health = get(server.port(), "/health");
+            assertEquals(200, health.statusCode());
+            assertEquals("{\"ok\":false,\"v\":1,\"db\":false,\"accounts\":false,\"keys\":true}", health.body());
         }
     }
 

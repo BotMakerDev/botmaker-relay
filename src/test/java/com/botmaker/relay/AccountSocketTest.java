@@ -33,6 +33,9 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -99,6 +102,14 @@ class AccountSocketTest {
     }
 
     // ---- authentication and token lifetime
+
+    @Test
+    void healthSaysAccountsAreOn() throws Exception {
+        HttpResponse<String> health = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/health")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals("{\"ok\":true,\"v\":1,\"db\":true,\"accounts\":true,\"keys\":true}", health.body());
+    }
 
     @Test
     void firstMessageMustBeAuth() throws Exception {

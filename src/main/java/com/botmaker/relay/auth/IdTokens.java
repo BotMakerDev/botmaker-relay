@@ -70,6 +70,7 @@ public final class IdTokens {
     private final Clock clock;
     private final DefaultJWTProcessor<SecurityContext> processor = new DefaultJWTProcessor<>();
     private final AtomicLong lastKeyFailureLog = new AtomicLong(Long.MIN_VALUE / 2);
+    private volatile boolean keysFailing;
 
     /**
      * @param projectId the Firebase project id (the token's audience)
@@ -114,6 +115,14 @@ public final class IdTokens {
         }
     }
 
+    /**
+     * Whether the last attempt to get Google's signing keys failed and no token has been checked against them since:
+     * sign-ins fail meanwhile. False before the first token. For {@code /health}.
+     */
+    public boolean keysFailing() {
+        return keysFailing;
+    }
+
     /** The user the token proves, or empty when the token fails any rule. */
     public Optional<Verified> verify(String jwt) {
         if (jwt == null || jwt.isBlank()) return Optional.empty();
@@ -123,11 +132,13 @@ public final class IdTokens {
                 return Optional.empty();
             }
             JWTClaimsSet claims = processor.process(signed, null);
+            keysFailing = false;
             return check(claims);
         } catch (RateLimitReachedException e) {
             // Any caller can cause this with a token naming an unknown kid; it says nothing about the key fetch.
             return Optional.empty();
         } catch (KeySourceException e) {
+            keysFailing = true;
             logKeyFailure(e);
             return Optional.empty();
         } catch (Exception e) {
