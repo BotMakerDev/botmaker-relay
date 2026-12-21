@@ -32,7 +32,7 @@ jobs:
       # Testcontainers needs Docker, which ubuntu-latest has.
       - run: mvn -B verify
 
-  # The Pilot web app the image serves at /p/*: botmaker-pilot at the commit pinned in pilot.ref, so a relay
+  # The Pilot web app the image serves at /p/*: botmaker-app at the commit pinned in pilot.ref, so a relay
   # tag always rebuilds the same web app. Move pilot.ref (one commit) to ship a newer web app.
   # Built in its own job with a read-only token: `npm ci` runs third-party install scripts, which must never sit
   # in the same job as the packages:write token (they could read it and push :stable, which the Pi deploys).
@@ -48,7 +48,7 @@ jobs:
         run: echo "ref=$(tr -d '[:space:]' < pilot.ref)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: BotMakerDev/botmaker-pilot
+          repository: BotMakerDev/botmaker-app
           ref: ${{ steps.pilot.outputs.ref }}
           path: pilot
           persist-credentials: false

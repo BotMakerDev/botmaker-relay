@@ -3,7 +3,7 @@
 # The BotMaker Pilot relay image. Build for the host:
 #   docker build -t botmaker-relay .
 # With the Pilot web app (an optional named build context; without it the image serves no /p/* page):
-#   docker build --build-context pilotweb=../botmaker-pilot/web/dist -t botmaker-relay .
+#   docker build --build-context pilotweb=../botmaker-app/web/dist -t botmaker-relay .
 # Both architectures (CI does this on a tag):
 #   docker buildx build --platform linux/arm64,linux/amd64 -t ghcr.io/botmakerdev/botmaker-relay:<tag> .
 #

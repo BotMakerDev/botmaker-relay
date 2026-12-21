@@ -38,7 +38,7 @@ PC registrations, devices and approvals. It runs separately from the public rela
 ## Building a release
 
 Run `mvn -B verify` with Java 25 and Docker for the PostgreSQL tests.
-The [image workflow](.github/workflows/image.yml) checks out BotMakerDev/botmaker-pilot
+The [image workflow](.github/workflows/image.yml) checks out BotMakerDev/botmaker-app
 at the full commit in `pilot.ref`. Publish that commit before building the image.
 For browser sign-in, set the relay repository's GitHub Actions variables `VITE_FIREBASE_API_KEY`
 and `VITE_FIREBASE_APP_ID` to the Firebase web app configuration before building. Both values
