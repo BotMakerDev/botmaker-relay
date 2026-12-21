@@ -304,14 +304,16 @@ final class Pairings implements AutoCloseable {
 
     /**
      * Sends a relay message to the PC's control socket, if open; bounded like its other answers, so a PC that never
-     * reads is closed rather than piling them up.
+     * reads is closed rather than piling them up. False when the PC has no control socket.
      */
-    void toPc(String pcId, RelayMessage message) {
+    boolean toPc(String pcId, RelayMessage message) {
         PcLink link;
         synchronized (this) {
             link = links.get(pcId);
         }
-        if (link != null) link.answer(message);
+        if (link == null) return false;
+        link.answer(message);
+        return true;
     }
 
     /** The PC asked to wake its phones. */

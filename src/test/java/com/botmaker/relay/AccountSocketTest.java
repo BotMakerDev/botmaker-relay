@@ -200,6 +200,67 @@ class AccountSocketTest {
         }
     }
 
+    // ---- send to my PC (the website; no device)
+
+    @Test
+    void sendReachesTheOwnedOnlinePc() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Peer page = signedIn("uid-a");
+        page.text(msg("send", "pcId", pc.id(), "repo", "LiQiyeDev/SwordXStaff"));
+        JsonNode sent = node(page.nextText());
+        assertEquals("sent", sent.get("type").asText(), sent.toString());
+        assertEquals(pc.id(), sent.get("pcId").asText());
+        assertEquals(node("{\"type\":\"open-bot\",\"v\":1,\"repo\":\"LiQiyeDev/SwordXStaff\"}"),
+                node(pc.control().nextText()));
+    }
+
+    @Test
+    void sendToAnotherAccountsOrAnUnknownPcIsNotYours() throws Exception {
+        Pc theirs = pc("uid-b", "Theirs");
+        Peer page = signedIn("uid-a");
+        page.text(msg("send", "pcId", theirs.id(), "repo", "LiQiyeDev/SwordXStaff"));
+        assertReason(page.nextText(), "send", "not-yours");
+        page.text(msg("send", "pcId", Ids.pcId(), "repo", "LiQiyeDev/SwordXStaff"));
+        assertReason(page.nextText(), "send", "not-yours");
+    }
+
+    @Test
+    void sendToAnOfflinePcIsOffline() throws Exception {
+        String pcId = Ids.pcId();
+        store.addPc(pcId, Ids.hash(Ids.secret()));
+        assertTrue(store.claimPc(pcId, "uid-a", "Laptop"));
+        Peer page = signedIn("uid-a");
+        page.text(msg("send", "pcId", pcId, "repo", "LiQiyeDev/SwordXStaff"));
+        assertReason(page.nextText(), "send", "offline");
+    }
+
+    @Test
+    void badRepoIsRefusedAndNothingReachesThePc() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Peer page = signedIn("uid-a");
+        for (String repo : new String[]{"a/b/c", "../x", "x/..", "x/.", "", "-x/y", "x", "x y/z"}) {
+            page.text(msg("send", "pcId", pc.id(), "repo", repo));
+            assertReason(page.nextText(), "send", "bad-repo");
+        }
+        page.text(msg("send", "pcId", pc.id(), "repo", "LiQiyeDev/Google.Sign-In_2"));
+        assertEquals("sent", type(page.nextText()));
+        assertEquals("LiQiyeDev/Google.Sign-In_2", node(pc.control().nextText()).get("repo").asText(),
+                "the PC heard only the good one");
+    }
+
+    @Test
+    void secondSendToOnePcWithin30sIsBusy() throws Exception {
+        Pc pc = pc("uid-a", "Desk");
+        Peer page = signedIn("uid-a");
+        page.text(msg("send", "pcId", pc.id(), "repo", "LiQiyeDev/SwordXStaff"));
+        assertEquals("sent", type(page.nextText()));
+        page.text(msg("send", "pcId", pc.id(), "repo", "LiQiyeDev/SwordXStaff"));
+        assertReason(page.nextText(), "send", "busy");
+        clock.advance(SendCaps.PER_PC_EVERY);
+        page.text(msg("send", "pcId", pc.id(), "repo", "LiQiyeDev/SwordXStaff"));
+        assertEquals("sent", type(page.nextText()));
+    }
+
     @Test
     void oversizeFrameClosesTheSocket() throws Exception {
         Peer phone = signedIn("uid-a");

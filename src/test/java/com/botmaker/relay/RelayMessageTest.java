@@ -240,4 +240,17 @@ class RelayMessageTest {
         assertTrue(RelayMessage.parse(null).isEmpty());
         assertTrue(RelayMessage.parse("null").isEmpty());
     }
+
+    @Test
+    void sendToMyPcMessages() {
+        String send = "{\"type\":\"send\",\"v\":1,\"pcId\":\"" + ID + "\",\"repo\":\"LiQiyeDev/SwordXStaff\"}";
+        assertEquals(send, RelayMessage.parse(send).orElseThrow().json());
+        assertEquals(new RelayMessage.Send(ID, ""),
+                RelayMessage.parse("{\"type\":\"send\",\"v\":1,\"pcId\":\"" + ID + "\"}").orElseThrow(),
+                "no repo parses empty: the hub answers bad-repo, not invalid");
+        assertTrue(RelayMessage.parse("{\"type\":\"send\",\"v\":1,\"repo\":\"a/b\"}").isEmpty(), "no pcId");
+        assertTrue(RelayMessage.parse("{\"type\":\"send\",\"v\":1,\"pcId\":\"short\",\"repo\":\"a/b\"}").isEmpty());
+        assertEquals("{\"type\":\"sent\",\"v\":1,\"pcId\":\"" + ID + "\"}", new RelayMessage.Sent(ID).json());
+        assertEquals("{\"type\":\"open-bot\",\"v\":1,\"repo\":\"a/b\"}", new RelayMessage.OpenBot("a/b").json());
+    }
 }

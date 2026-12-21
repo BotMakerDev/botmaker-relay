@@ -16,6 +16,13 @@ A browser always sends an `Origin` header, so only these pages may open the acco
 `RELAY_ACCOUNT_ORIGINS`, a comma-separated list of exact origins, replaces that list. A request with no `Origin` is
 Studio and always passes. Any other page gets 403 before the upgrade, and the relay logs `account-origin-refused`.
 
+The website's *Send to my PC* is one account-socket message that needs no device:
+`{"type":"send","v":1,"pcId":…,"repo":"<owner>/<name>"}`. The relay answers `sent`, or `error` of `send` with reason
+`bad-repo`, `not-yours` (another account's PC or an unknown one), `offline` or `busy`. `busy` means more than 10
+sends from the account in an hour, or a second send to that PC within 30 s; these caps are kept in memory. The PC's
+control socket gets `{"type":"open-bot","v":1,"repo":…}`. The core checks the bot against the signed catalog, and
+Studio asks before fetching anything. The relay logs `bot-sent` with the `pcId` only, never the repository.
+
 With the project ID unset, QR pairing still works and the relay logs `accounts-disabled`.
 With it set, look for `accounts-enabled` at startup. `/health` answers
 `{"ok":…,"v":1,"db":…,"accounts":…,"keys":…}`: `ok` and `db` false when PostgreSQL does not answer, `accounts`

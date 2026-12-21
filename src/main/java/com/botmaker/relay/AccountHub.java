@@ -84,6 +84,7 @@ final class AccountHub implements AutoCloseable {
     private final String trustedProxy;
     private final AccountOrigins origins;
     private final RateLimiter opens;
+    private final SendCaps sendCaps = new SendCaps();
     private final StripedWork work = new StripedWork(STRIPES, QUEUE, "relay-account");
     private final ScheduledExecutorService timer;
 
@@ -171,6 +172,7 @@ final class AccountHub implements AutoCloseable {
                 }
             }
             openers.values().removeIf(o -> now.isAfter(o.at().plus(JOIN_TTL)));
+            sendCaps.sweep(now);
         }
         for (AccountSocket socket : late) socket.close(StatusCode.POLICY_VIOLATION, "Not signed in in time");
         for (AccountSocket socket : expired) socket.close(StatusCode.POLICY_VIOLATION, "Token expired");
@@ -229,6 +231,7 @@ final class AccountHub implements AutoCloseable {
             case RelayMessage.Devices m -> run(socket, "devices", () -> devices(socket));
             case RelayMessage.RemoveDevice m -> run(socket, "remove-device", () -> removeDevice(socket, m.deviceId()));
             case RelayMessage.DeleteAccount m -> run(socket, "delete-account", () -> deleteAccount(socket));
+            case RelayMessage.Send m -> run(socket, "send", () -> send(socket, m.pcId(), m.repo()));
             case RelayMessage.Proof m -> run(socket, "device-proof", () -> proof(socket, m));
             case RelayMessage.PairingAck m -> run(socket, "pairing-ack",
                     () -> pairingAck(socket, m.pcId(), m.stamp()));
@@ -363,7 +366,29 @@ final class AccountHub implements AutoCloseable {
     }
 
     /**
-     * The device asks to join one of the account's PCs: the request goes to the PC and to the account's devices that
+     * The website sends a catalog bot to one of the account's PCs (no device needed): checked in this order, a repo of
+     * the wrong shape ({@code bad-repo}), a PC the account does not own, unknown included ({@code not-yours}), one
+     * whose control socket is closed ({@code offline}), the caps ({@code busy}). The PC hears {@code open-bot}; the
+     * core checks the bot against the signed catalog and Studio asks before anything is fetched. The repo is not
+     * logged.
+     */
+    private void send(AccountSocket socket, String pcId, String repo) {
+        String reason = !SendCaps.isRepo(repo) ? "bad-repo"
+                : !store.ownerOf(pcId).map(socket.uid::equals).orElse(false) ? "not-yours"
+                : !pairings.online(pcId) ? "offline"
+                : !sendCaps.tryTake(socket.uid, pcId, clock.instant()) ? "busy"
+                : !pairings.toPc(pcId, new RelayMessage.OpenBot(repo)) ? "offline"   // it went meanwhile
+                : null;
+        if (reason != null) {
+            socket.send(new RelayMessage.AccountError("send", reason));
+            return;
+        }
+        socket.send(new RelayMessage.Sent(pcId));
+        RelayServer.log("bot-sent", Map.of("pcId", pcId));
+    }
+
+    /**
+     * The device asks to join one of the account's PCs:the request goes to the PC and to the account's devices that
      * are connected and approved for it. Another account's PC, an unknown one, and one over the caps are all refused
      * alike.
      */

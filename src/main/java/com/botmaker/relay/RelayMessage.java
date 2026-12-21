@@ -286,6 +286,36 @@ public sealed interface RelayMessage {
         }
     }
 
+    /**
+     * Website to relay: open the catalog bot {@code repo} ({@code owner/name}) on the account's PC {@code pcId}. Needs
+     * no device: the browser is never one. {@code repo} is checked by the hub ({@code bad-repo}), empty when absent.
+     */
+    record Send(String pcId, String repo) implements RelayMessage {
+        @Override
+        public String json() {
+            ObjectNode out = start("send");
+            out.put("pcId", pcId);
+            out.put("repo", repo);
+            return out.toString();
+        }
+    }
+
+    /** Relay to website: the PC got the send (it is online and the bot is on its way to Studio's prompt). */
+    record Sent(String pcId) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("sent", "pcId", pcId);
+        }
+    }
+
+    /** Relay to PC (control socket): the account's owner sent the catalog bot {@code repo} from the website. */
+    record OpenBot(String repo) implements RelayMessage {
+        @Override
+        public String json() {
+            return write("open-bot", "repo", repo);
+        }
+    }
+
     /** Phone to relay: delete the account and everything the relay keeps for it. */
     record DeleteAccount() implements RelayMessage {
         @Override
@@ -584,6 +614,7 @@ public sealed interface RelayMessage {
             case "refuse" -> id(node, "requestId").map(Refuse::new);
             case "devices" -> Optional.of(new Devices());
             case "remove-device" -> id(node, "deviceId").map(RemoveDevice::new);
+            case "send" -> id(node, "pcId").map(pcId -> new Send(pcId, text(node, "repo").orElse("")));
             case "delete-account" -> Optional.of(new DeleteAccount());
             case "device-proof" -> proof(node);
             case "pairing-ack" -> pairingAck(node);
