@@ -148,7 +148,7 @@ public final class RelayServer implements AutoCloseable {
         String projectId = config.firebaseProjectId();
         IdTokens checker = projectId == null ? null : tokens != null ? tokens : IdTokens.remote(projectId, clock);
         AccountHub hub = checker == null ? null
-                : new AccountHub(store, made, checker, clock, config.trustedProxy());
+                : new AccountHub(store, made, checker, clock, config.trustedProxy(), config.accountOrigins());
         made.accounts(hub);
         log(hub == null ? "accounts-disabled" : "accounts-enabled",
                 hub == null ? Map.of("reason", "RELAY_FIREBASE_PROJECT_ID is not set") : Map.of());

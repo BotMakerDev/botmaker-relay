@@ -22,10 +22,19 @@ import java.util.Map;
  *                             answers 404
  * @param firebaseProjectId    the Firebase project whose ID tokens the relay accepts
  *                             ({@code RELAY_FIREBASE_PROJECT_ID}), or null: accounts are off
+ * @param accountOrigins       the web pages that may open the account socket ({@code RELAY_ACCOUNT_ORIGINS}, the
+ *                             BotMaker website by default)
  */
 public record RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
                           Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir,
-                          String firebaseProjectId) {
+                          String firebaseProjectId, AccountOrigins accountOrigins) {
+
+    /** A configuration whose account socket takes the BotMaker website's origins. */
+    public RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
+                       Path fcmKeyFile, int totalMbit, String trustedProxy, Path webDir, String firebaseProjectId) {
+        this(port, databaseUrl, databaseUser, databasePasswordFile, fcmKeyFile, totalMbit, trustedProxy, webDir,
+                firebaseProjectId, AccountOrigins.parse(null));
+    }
 
     /** A configuration with no accounts. */
     public RelayConfig(int port, String databaseUrl, String databaseUser, Path databasePasswordFile,
@@ -65,7 +74,8 @@ public record RelayConfig(int port, String databaseUrl, String databaseUser, Pat
                 totalMbit,
                 trustedProxy == null ? DEFAULT_TRUSTED_PROXY : trustedProxy,
                 webDir == null ? null : Path.of(webDir),
-                optional(env, "RELAY_FIREBASE_PROJECT_ID"));
+                optional(env, "RELAY_FIREBASE_PROJECT_ID"),
+                AccountOrigins.parse(optional(env, "RELAY_ACCOUNT_ORIGINS")));
     }
 
     private static String optional(Map<String, String> env, String name) {

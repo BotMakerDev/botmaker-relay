@@ -10,6 +10,12 @@ Set `RELAY_FIREBASE_PROJECT_ID=botmaker-pilot` to enable the account socket at
 Google's public signing keys. The project ID is public. `RELAY_FCM_KEY_FILE` is separate
 and supplies push credentials only.
 
+A browser always sends an `Origin` header, so only these pages may open the account socket:
+`https://botmakerhub.com`, `https://www.botmakerhub.com`, `https://botmakerdev.github.io`,
+`https://pilot.botmakerhub.com` (the Pilot web client) and `https://localhost` (the BotPilot app's WebView).
+`RELAY_ACCOUNT_ORIGINS`, a comma-separated list of exact origins, replaces that list. A request with no `Origin` is
+Studio and always passes. Any other page gets 403 before the upgrade, and the relay logs `account-origin-refused`.
+
 With the project ID unset, QR pairing still works and the relay logs `accounts-disabled`.
 With it set, look for `accounts-enabled` at startup. `/health` answers
 `{"ok":…,"v":1,"db":…,"accounts":…,"keys":…}`: `ok` and `db` false when PostgreSQL does not answer, `accounts`

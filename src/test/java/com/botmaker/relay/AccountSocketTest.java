@@ -182,6 +182,25 @@ class AccountSocketTest {
     }
 
     @Test
+    void theWebsiteMayOpenIt() throws Exception {
+        Peer page = accountFrom("https://botmakerhub.com");
+        page.text(msg("auth", "idToken", token("uid-a", clock.instant().plus(Duration.ofHours(1)))));
+        roundTrip(page);
+        page.text(msg("pcs"));
+        assertEquals("pcs", type(page.nextText()));
+    }
+
+    @Test
+    void anotherSiteIsRefusedBeforeTheUpgrade() throws Exception {
+        try {
+            accountFrom("https://evil.example");
+            fail("a page of another site must not open the account socket");
+        } catch (ExecutionException e) {
+            assertEquals(403, assertInstanceOf(UpgradeException.class, e.getCause()).getResponseStatusCode());
+        }
+    }
+
+    @Test
     void oversizeFrameClosesTheSocket() throws Exception {
         Peer phone = signedIn("uid-a");
         phone.text(msg("token", "idToken", "x".repeat(Pairings.MAX_TEXT + 1)));
@@ -1057,6 +1076,14 @@ class AccountSocketTest {
     private Peer account() throws Exception {
         Peer peer = new Peer();
         client.connect(peer, new ClientUpgradeRequest(uri("/relay/account"))).get(5, TimeUnit.SECONDS);
+        return peer;
+    }
+
+    private Peer accountFrom(String origin) throws Exception {
+        Peer peer = new Peer();
+        ClientUpgradeRequest request = new ClientUpgradeRequest(uri("/relay/account"));
+        request.setHeader("Origin", origin);
+        client.connect(peer, request).get(5, TimeUnit.SECONDS);
         return peer;
     }
 

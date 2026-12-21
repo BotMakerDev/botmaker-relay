@@ -6,6 +6,7 @@ package com.botmaker.relay;
 import com.botmaker.relay.auth.DeviceProof;
 import com.botmaker.relay.auth.IdTokens;
 import com.botmaker.relay.store.Store;
+import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.HttpStatus;
 import org.eclipse.jetty.server.Response;
 import org.eclipse.jetty.websocket.api.StatusCode;
@@ -81,6 +82,7 @@ final class AccountHub implements AutoCloseable {
     private final IdTokens tokens;
     private final Clock clock;
     private final String trustedProxy;
+    private final AccountOrigins origins;
     private final RateLimiter opens;
     private final StripedWork work = new StripedWork(STRIPES, QUEUE, "relay-account");
     private final ScheduledExecutorService timer;
@@ -89,12 +91,14 @@ final class AccountHub implements AutoCloseable {
     private final Set<AccountSocket> sockets = new HashSet<>();
     private final Map<String, List<AccountSocket>> byUid = new HashMap<>();
 
-    AccountHub(Store store, Pairings pairings, IdTokens tokens, Clock clock, String trustedProxy) {
+    AccountHub(Store store, Pairings pairings, IdTokens tokens, Clock clock, String trustedProxy,
+               AccountOrigins origins) {
         this.store = store;
         this.pairings = pairings;
         this.tokens = tokens;
         this.clock = clock;
         this.trustedProxy = trustedProxy;
+        this.origins = origins;
         this.opens = new RateLimiter(OPENS_PER_MINUTE, Duration.ofMinutes(1), clock);
         this.timer = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "relay-accounts");
@@ -105,9 +109,17 @@ final class AccountHub implements AutoCloseable {
         timer.scheduleAtFixedRate(this::sweep, every, every, TimeUnit.MILLISECONDS);
     }
 
-    /** Maps {@link #PATH}; an address opening more than {@link #OPENS_PER_MINUTE} a minute is answered 429. */
+    /**
+     * Maps {@link #PATH}; a page whose {@code Origin} is not one of {@link AccountOrigins} is answered 403, and an
+     * address opening more than {@link #OPENS_PER_MINUTE} a minute 429.
+     */
     void configure(ServerWebSocketContainer container) {
         container.addMapping(PATH, (request, response, callback) -> {
+            if (!origins.allows(request.getHeaders().get(HttpHeader.ORIGIN))) {
+                RelayServer.log("account-origin-refused", Map.of());
+                Response.writeError(request, response, callback, HttpStatus.FORBIDDEN_403);
+                return null;
+            }
             if (!opens.tryAcquire(ClientIp.of(request, trustedProxy))) {
                 Response.writeError(request, response, callback, HttpStatus.TOO_MANY_REQUESTS_429);
                 return null;
