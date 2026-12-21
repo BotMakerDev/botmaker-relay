@@ -805,8 +805,8 @@ class PairingsTest {
     @Test
     void textFloodClosesTheSocket() throws Exception {
         Peer control = control(pcId, secret);
-        // Just past the burst: many more writes racing the server's close can reset the connection, read as 1006.
-        int flood = MessageRate.BURST + 5;
+        // Far past the burst: what arrives after the close is dropped, never closed on again (that read as 1006).
+        int flood = 200;
         for (int i = 0; i < flood; i++) control.text("{\"type\":\"forget-push\",\"v\":1}");
         control.awaitClose();
         assertEquals(StatusCode.POLICY_VIOLATION, control.closeCode);

@@ -53,6 +53,10 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
 
     @Override
     public final void onWebSocketText(String message) {
+        if (closing) {                                  // read on and drop, so the close completes
+            demand();
+            return;
+        }
         if (!rate.tryTake()) {
             RelayServer.log("flood-closed", Map.of("pcId", pcId, "socket", getClass().getSimpleName()));
             close(StatusCode.POLICY_VIOLATION, "Too many messages");
@@ -175,7 +179,14 @@ public abstract sealed class PipeEnd implements Session.Listener permits PhoneSo
         open.sendText(message, Callback.from(() -> close(status, reason), failure -> close(status, reason)));
     }
 
+    /**
+     * Set once the relay closes the socket: a second close while the first is under way (a flood keeps arriving)
+     * could end the connection without its close frame, which the peer reads as 1006.
+     */
+    private volatile boolean closing;
+
     void close(int status, String reason) {
+        closing = true;
         Session open = session;
         if (open != null && open.isOpen()) open.close(status, reason, Callback.NOOP);
     }

@@ -37,6 +37,8 @@ public final class PcLink implements Session.Listener.AutoDemanding {
     private final Pairings pairings;
     private final MessageRate rate = new MessageRate(System::nanoTime);
     private volatile Session session;
+    /** Set once a flood closed the socket: what still arrives is dropped, never closed on again. */
+    private volatile boolean flooded;
 
     /** This PC's phones, waiting or paired. Guarded by the lock of {@link Pairings}. */
     final Set<PhoneSocket> phones = new HashSet<>();
@@ -71,7 +73,9 @@ public final class PcLink implements Session.Listener.AutoDemanding {
 
     @Override
     public void onWebSocketText(String message) {
+        if (flooded) return;                            // read on and drop, so the close completes
         if (!rate.tryTake()) {
+            flooded = true;
             RelayServer.log("flood-closed", Map.of("pcId", pcId, "socket", "control"));
             Session open = session;
             if (open != null) open.close(StatusCode.POLICY_VIOLATION, "Too many messages", Callback.NOOP);
