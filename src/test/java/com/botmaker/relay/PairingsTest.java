@@ -805,14 +805,16 @@ class PairingsTest {
     @Test
     void textFloodClosesTheSocket() throws Exception {
         Peer control = control(pcId, secret);
-        for (int i = 0; i < 200; i++) control.text("{\"type\":\"forget-push\",\"v\":1}");
+        // Just past the burst: many more writes racing the server's close can reset the connection, read as 1006.
+        int flood = MessageRate.BURST + 5;
+        for (int i = 0; i < flood; i++) control.text("{\"type\":\"forget-push\",\"v\":1}");
         control.awaitClose();
         assertEquals(StatusCode.POLICY_VIOLATION, control.closeCode);
 
         Peer again = control(pcId, secret);
         Peer phone = phone(pcId, null);
         incoming(again);
-        for (int i = 0; i < 200; i++) phone.text("not json");
+        for (int i = 0; i < flood; i++) phone.text("not json");
         phone.awaitClose();
         assertEquals(StatusCode.POLICY_VIOLATION, phone.closeCode);
     }
