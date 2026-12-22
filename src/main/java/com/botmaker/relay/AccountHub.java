@@ -699,6 +699,15 @@ final class AccountHub implements AutoCloseable {
         }
         RelayServer.log("pc-claimed", Map.of("pcId", link.pcId));
         link.answer(new RelayMessage.Claimed());
+        tellPcs(verified.get().uid());
+    }
+
+    /**
+     * The account's PCs changed: each of its live sockets gets the list as if it had asked, so a phone shows a PC as
+     * soon as Studio signs in. On the socket's own thread, so no older list comes after a newer one.
+     */
+    private void tellPcs(String uid) {
+        for (AccountSocket socket : socketsOf(uid)) run(socket, "pcs", () -> pcs(socket));
     }
 
     /**
@@ -711,6 +720,7 @@ final class AccountHub implements AutoCloseable {
         store.releasePc(link.pcId, owner.get());
         RelayServer.log("pc-released", Map.of("pcId", link.pcId));
         pairings.rekeyNow(link.pcId);
+        tellPcs(owner.get());
     }
 
     /**

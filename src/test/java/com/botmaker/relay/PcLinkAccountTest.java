@@ -120,6 +120,30 @@ class PcLinkAccountTest {
     }
 
     @Test
+    void claimAndReleaseTellTheAccountsPhones() throws Exception {
+        Phone phone = device("uid-a", "Phone");
+        Peer other = signedIn("uid-b");
+        Pc pc = pc(null);
+
+        pc.control.text(msg("claim", "idToken", token("uid-a"), "name", "Desk"));
+        assertEquals("claimed", type(pc.control.nextText()));
+        JsonNode told = node(phone.peer.nextText());
+        assertEquals("pcs", told.get("type").asText());
+        assertEquals(1, told.get("list").size());
+        JsonNode entry = told.get("list").get(0);
+        assertEquals(pc.id, entry.get("pcId").asText());
+        assertEquals("Desk", entry.get("name").asText());
+        assertTrue(entry.get("online").asBoolean());
+        assertFalse(entry.get("approved").asBoolean());
+
+        pc.control.text(msg("release"));
+        told = node(phone.peer.nextText());
+        assertEquals("pcs", told.get("type").asText());
+        assertEquals(0, told.get("list").size());
+        roundTrip(other);                                       // its next message is its own answer: it heard neither
+    }
+
+    @Test
     void claimOfOwnedPcRefused() throws Exception {
         Pc pc = pc("uid-b");
         pc.control.text(msg("claim", "idToken", token("uid-a"), "name", "Mine now"));

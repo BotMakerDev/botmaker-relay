@@ -332,7 +332,10 @@ public sealed interface RelayMessage {
         }
     }
 
-    /** Relay to phone: the account's PCs; {@code approved} is about the asking device. */
+    /**
+     * Relay to phone: the account's PCs; {@code approved} is about the asking device. The answer to {@link Pcs}, and
+     * sent unasked to each of the account's sockets when a PC is claimed or released.
+     */
     record PcList(java.util.List<Entry> list) implements RelayMessage {
         public record Entry(String pcId, String name, boolean online, boolean approved) {
         }
