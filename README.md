@@ -38,6 +38,9 @@ PC registrations, devices and approvals. It runs separately from the public rela
 ## Building a release
 
 Run `mvn -B verify` with Java 25 and Docker for the PostgreSQL tests.
+`DevRelay`, in the test code, is a relay in memory whose test users sign in with no password; `tools/phone.mjs` of the
+umbrella repo starts it to try the phone app. Its signing key is made at each start and no other relay trusts it.
+
 The [image workflow](.github/workflows/image.yml) checks out BotMakerDev/botmaker-app
 at the full commit in `pilot.ref`. Publish that commit before building the image.
 For browser sign-in, set the relay repository's GitHub Actions variables `VITE_FIREBASE_API_KEY`
