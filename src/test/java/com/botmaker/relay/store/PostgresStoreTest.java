@@ -4,6 +4,7 @@
 package com.botmaker.relay.store;
 
 import com.botmaker.relay.Ids;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.junit.jupiter.Container;
@@ -16,11 +17,15 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs against a real Postgres 17 in Docker; skipped, not faked, when Docker is not there. */
@@ -30,6 +35,7 @@ class PostgresStoreTest extends AccountStoreContract {
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
 
+    private final List<PostgresStore> opened = new ArrayList<>();
     private PostgresStore store;
 
     @Override
@@ -48,7 +54,77 @@ class PostgresStoreTest extends AccountStoreContract {
         try (Connection c = connect(); Statement s = c.createStatement()) {
             s.execute("drop schema if exists pilot cascade");
         }
-        store = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        store = open();
+    }
+
+    @AfterEach
+    void closeStores() {
+        opened.forEach(PostgresStore::close);
+    }
+
+    private PostgresStore open() {
+        return open(POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    /** A store that the end of the test closes. */
+    private PostgresStore open(String user, String password) {
+        PostgresStore made = new PostgresStore(POSTGRES.getJdbcUrl(), user, password);
+        opened.add(made);
+        return made;
+    }
+
+    @Test
+    void callsShareAFewConnections() throws Exception {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        try (var threads = Executors.newFixedThreadPool(20)) {
+            List<Future<Boolean>> answers = new ArrayList<>();
+            for (int i = 0; i < 400; i++) answers.add(threads.submit(() -> store.checkPc(pc, Ids.hash("x"))));
+            for (Future<Boolean> answer : answers) assertTrue(answer.get());
+        }
+        int open = poolConnections();
+        assertTrue(open >= 1 && open <= PostgresStore.MAX_CONNECTIONS, open + " open: kept, and never past the cap");
+    }
+
+    @Test
+    void theStoreAnswersAgainAfterTheDatabaseDroppedItsConnections() throws Exception {
+        String pc = Ids.pcId();
+        store.addPc(pc, Ids.hash("x"));
+        try (Connection c = connect(); Statement s = c.createStatement()) {
+            s.execute("select pg_terminate_backend(pid) from pg_stat_activity where " + POOL_CONNECTIONS);
+        }
+        Thread.sleep(600);                               // the pool trusts a connection used in the last half second
+        assertTrue(store.reachable());
+        assertTrue(store.checkPc(pc, Ids.hash("x")));
+    }
+
+    @Test
+    void closingTheStoreClosesItsConnections() throws Exception {
+        assertTrue(poolConnections() >= 1);
+        store.close();
+        for (int i = 0; i < 50 && poolConnections() > 0; i++) Thread.sleep(100);
+        assertEquals(0, poolConnections());
+        assertFalse(store.reachable());
+    }
+
+    @Test
+    void aRefusedLoginSaysWhyAndLeavesNothingOpen() throws Exception {
+        int before = poolConnections();
+        StoreException refused = assertThrows(StoreException.class, () -> open(POSTGRES.getUsername(), "wrong"));
+        assertTrue(refused.getCause() instanceof SQLException, "the database's own reason, not the pool's");
+        assertFalse(refused.getCause().getMessage().contains("wrong"), "never the password");
+        assertEquals(before, poolConnections());
+    }
+
+    private static final String POOL_CONNECTIONS =
+            "pid <> pg_backend_pid() and datname = current_database() and backend_type = 'client backend'";
+
+    private static int poolConnections() throws SQLException {
+        try (Connection c = connect(); Statement s = c.createStatement();
+             var rows = s.executeQuery("select count(*) from pg_stat_activity where " + POOL_CONNECTIONS)) {
+            rows.next();
+            return rows.getInt(1);
+        }
     }
 
     @Test
@@ -140,10 +216,10 @@ class PostgresStoreTest extends AccountStoreContract {
             s.execute("revoke create on database " + c.getCatalog() + " from public");
             s.execute("create schema pilot authorization relay_only");
         }
-        PostgresStore limited = new PostgresStore(POSTGRES.getJdbcUrl(), "relay_only", "relay-only-test");
+        PostgresStore limited = open("relay_only", "relay-only-test");
         String pc = Ids.pcId();
         limited.addPc(pc, Ids.hash("x"));
-        PostgresStore again = new PostgresStore(POSTGRES.getJdbcUrl(), "relay_only", "relay-only-test");
+        PostgresStore again = open("relay_only", "relay-only-test");
         assertTrue(again.checkPc(pc, Ids.hash("x")));
         assertTrue(again.claimPc(pc, "u1", "Desk"), "schema v2 (alter table on pcs) ran under the limited role");
         assertEquals(1, again.pcsOf("u1", null).size());
@@ -156,8 +232,7 @@ class PostgresStoreTest extends AccountStoreContract {
         assertTrue(store.claimPc(pc, "u1", "Desk"));
         String device = store.addDevice("u1", new byte[]{1}, "Phone").orElseThrow();
         store.approve(pc, device);
-        PostgresStore second = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                POSTGRES.getPassword());
+        PostgresStore second = open();
         assertTrue(second.isApproved(pc, device));
         assertEquals(1, second.pcsOf("u1", device).size());
     }
@@ -176,14 +251,12 @@ class PostgresStoreTest extends AccountStoreContract {
             s.execute("insert into pilot.join_requests (id, pc_id, device_id) values ('" + old + "', '" + pc
                     + "', '" + device + "')");
         }
-        PostgresStore upgraded = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                POSTGRES.getPassword());
+        PostgresStore upgraded = open();
         assertTrue(upgraded.joinOf("u1", old).isEmpty(), "no commit: it cannot be answered, so it went");
         byte[] commit = new byte[32];
         commit[5] = 7;
         String id = upgraded.addJoin("u1", pc, device, commit).orElseThrow().requestId();
-        PostgresStore again = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                POSTGRES.getPassword());
+        PostgresStore again = open();
         assertArrayEquals(commit, again.joinOf("u1", id).orElseThrow().commit(), "applied again: the row stays");
     }
 
@@ -226,8 +299,7 @@ class PostgresStoreTest extends AccountStoreContract {
     void theSchemaIsAppliedOnceAndKeepsItsRows() {
         String pc = Ids.pcId();
         store.addPc(pc, Ids.hash("x"));
-        PostgresStore second = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                POSTGRES.getPassword());
+        PostgresStore second = open();
         assertTrue(second.checkPc(pc, Ids.hash("x")));
     }
 

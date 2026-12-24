@@ -16,15 +16,20 @@ final class PostgresStores {
 
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
 
+    /** The store of the test before: its relay is stopped, so its connections go when the next test asks for a store. */
+    private static PostgresStore last;
+
     private PostgresStores() {
     }
 
     static synchronized Store fresh() throws Exception {
         if (!POSTGRES.isRunning()) POSTGRES.start();
+        if (last != null) last.close();
         try (Connection c = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                 POSTGRES.getPassword()); Statement s = c.createStatement()) {
             s.execute("drop schema if exists pilot cascade");
         }
-        return new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        last = new PostgresStore(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        return last;
     }
 }

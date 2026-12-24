@@ -27,6 +27,7 @@
         <jackson.version>2.17.2</jackson.version>
         <jetty.version>12.1.14</jetty.version>
         <pgjdbc.version>42.7.15</pgjdbc.version>
+        <hikari.version>7.1.0</hikari.version>
         <nimbus.version>10.11.1</nimbus.version>
         <testcontainers.version>2.0.5</testcontainers.version>
     </properties>
@@ -51,6 +52,12 @@
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <version>${pgjdbc.version}</version>
+        </dependency>
+        <!-- The pool of database connections (PostgresStore). -->
+        <dependency>
+            <groupId>com.zaxxer</groupId>
+            <artifactId>HikariCP</artifactId>
+            <version>${hikari.version}</version>
         </dependency>
         <!-- Checks Firebase ID tokens (RS256, remote JWK set) for the accounts feature. -->
         <dependency>

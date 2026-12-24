@@ -4,13 +4,15 @@
 package com.botmaker.relay.store;
 
 import com.botmaker.relay.Ids;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.pool.HikariPool;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -22,17 +24,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Properties;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The {@link Store} in Postgres, schema {@code pilot}. It opens a connection for each call: the relay's few
- * database calls (a registration, a token, a daily cleanup) do not need a pool. At most {@link #MAX_CONNECTIONS}
- * are open at once, though: a flood of calls waits for a slot, then fails, and never exhausts the database's own
- * connections.
+ * The {@link Store} in Postgres, schema {@code pilot}, on a pool of connections: a call takes one and gives it back,
+ * instead of opening its own. At most {@link #MAX_CONNECTIONS} are open at once: a flood of calls waits for one, then
+ * fails, and never exhausts the database's own connections. {@link #close()} it when the relay stops.
  */
-public final class PostgresStore implements Store {
+public final class PostgresStore implements Store, AutoCloseable {
 
     /** A database that does not answer must not hold a request thread: seconds, as the pgjdbc properties take them. */
     static final int CONNECT_TIMEOUT_SECONDS = 5;
@@ -42,10 +41,7 @@ public final class PostgresStore implements Store {
     /** Connections open at once, at most; a call past them waits up to {@link #CONNECT_TIMEOUT_SECONDS}. */
     static final int MAX_CONNECTIONS = 4;
 
-    private final String url;
-    private final String user;
-    private final String password;
-    private final Semaphore slots = new Semaphore(MAX_CONNECTIONS, true);
+    private final HikariDataSource pool;
 
     /**
      * Connects once to check the database answers, and creates the tables when they are absent. The schema is created
@@ -53,10 +49,8 @@ public final class PostgresStore implements Store {
      * is there, and the relay's role holds CREATE on schema {@code pilot} only.
      */
     public PostgresStore(String url, String user, String password) {
-        this.url = url;
-        this.user = user;
-        this.password = password;
-        try (Connection c = connect(); Statement s = c.createStatement()) {
+        pool = pool(url, user, password);
+        try (Connection c = pool.getConnection(); Statement s = c.createStatement()) {
             boolean exists;
             try (ResultSet row = s.executeQuery("select to_regnamespace('pilot') is not null")) {
                 exists = row.next() && row.getBoolean(1);
@@ -66,6 +60,7 @@ public final class PostgresStore implements Store {
             s.execute(schemaSql("/schema-v2.sql"));
             s.execute(schemaSql("/schema-v3.sql"));
         } catch (SQLException e) {
+            pool.close();
             throw new StoreException("Cannot apply the database schema", e);
         }
     }
@@ -77,7 +72,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public boolean checkPc(String pcId, byte[] secretHash) {
-        try (Slot slot = slot(); Connection c = connect();
+        try (Connection c = pool.getConnection();
              PreparedStatement q = c.prepareStatement("select secret_hash from pilot.pcs where pc_id = ?")) {
             q.setString(1, pcId);
             try (ResultSet rows = q.executeQuery()) {
@@ -96,7 +91,7 @@ public final class PostgresStore implements Store {
     @Override
     public void seenAll(java.util.Collection<String> pcIds) {
         if (pcIds.isEmpty()) return;
-        try (Slot slot = slot(); Connection c = connect();
+        try (Connection c = pool.getConnection();
              PreparedStatement q = c.prepareStatement("update pilot.pcs set last_seen = now() where pc_id = any (?)")) {
             q.setArray(1, c.createArrayOf("text", pcIds.toArray()));
             q.executeUpdate();
@@ -125,7 +120,7 @@ public final class PostgresStore implements Store {
                     returning 1)
                 select exists (select 1 from added)
                     or exists (select 1 from pilot.push_targets where pc_id = ? and fcm_token = ?)""";
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             q.setString(1, pcId);
             q.setString(2, fcmToken);
             q.setString(3, pcId);
@@ -142,7 +137,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public List<String> pushTargets(String pcId) {
-        try (Slot slot = slot(); Connection c = connect();
+        try (Connection c = pool.getConnection();
              PreparedStatement q = c.prepareStatement("select fcm_token from pilot.push_targets where pc_id = ?")) {
             q.setString(1, pcId);
             List<String> tokens = new ArrayList<>();
@@ -176,7 +171,7 @@ public final class PostgresStore implements Store {
     }
 
     private int update(String sql, Object... params) {
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             for (int i = 0; i < params.length; i++) q.setObject(i + 1, params[i]);
             return q.executeUpdate();
         } catch (SQLException e) {
@@ -184,40 +179,39 @@ public final class PostgresStore implements Store {
         }
     }
 
-    /** One of the {@link #MAX_CONNECTIONS} slots, held until closed. */
-    private interface Slot extends AutoCloseable {
-        @Override
-        void close();
-    }
-
-    private Slot slot() {
-        try {
-            if (!slots.tryAcquire(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                throw new StoreException("Every database connection is busy", null);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new StoreException("Interrupted while waiting for a database connection", e);
-        }
-        return slots::release;
-    }
-
     @Override
     public boolean reachable() {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             return c.isValid(PING_TIMEOUT_SECONDS);
-        } catch (SQLException | StoreException e) {
+        } catch (SQLException e) {
             return false;
         }
     }
 
-    private Connection connect() throws SQLException {
-        Properties props = new Properties();
-        props.setProperty("user", user);
-        props.setProperty("password", password);
-        props.setProperty("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
-        props.setProperty("socketTimeout", String.valueOf(SOCKET_TIMEOUT_SECONDS));
-        return DriverManager.getConnection(url, props);
+    /** Closes the pool's connections; a call after it fails. */
+    @Override
+    public void close() {
+        pool.close();
+    }
+
+    /** The pool, holding one connection already: a database that does not answer or refuses the role fails here. */
+    private static HikariDataSource pool(String url, String user, String password) {
+        HikariConfig config = new HikariConfig();
+        config.setPoolName("relay");
+        config.setJdbcUrl(url);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setMaximumPoolSize(MAX_CONNECTIONS);
+        config.setMinimumIdle(1);                        // most of the day one is enough; the others close when idle
+        config.setConnectionTimeout(TimeUnit.SECONDS.toMillis(CONNECT_TIMEOUT_SECONDS));
+        config.setValidationTimeout(TimeUnit.SECONDS.toMillis(PING_TIMEOUT_SECONDS));
+        config.addDataSourceProperty("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
+        config.addDataSourceProperty("socketTimeout", String.valueOf(SOCKET_TIMEOUT_SECONDS));
+        try {
+            return new HikariDataSource(config);
+        } catch (HikariPool.PoolInitializationException e) {
+            throw new StoreException("Cannot connect to the database", e.getCause() == null ? e : e.getCause());
+        }
     }
 
     private static String schemaSql(String resource) {
@@ -246,7 +240,7 @@ public final class PostgresStore implements Store {
 
     /** Runs {@code work} in one transaction on one connection: it commits, or it rolls back and rethrows. */
     private <T> T tx(String what, Work<T> work) {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             c.setAutoCommit(false);
             try {
                 T result = work.run(c);
@@ -344,7 +338,7 @@ public final class PostgresStore implements Store {
                                join pilot.devices d on d.device_id = a.device_id
                                where a.pc_id = p.pc_id and a.device_id = ? and d.uid = ?)
                 from pilot.pcs p where p.owner_uid = ? order by p.created, p.pc_id""";
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             bind(q, deviceId, uid, uid);
             List<PcRow> out = new ArrayList<>();
             try (ResultSet rows = q.executeQuery()) {
@@ -379,7 +373,7 @@ public final class PostgresStore implements Store {
     public List<DeviceRow> devicesOf(String uid) {
         String sql = "select device_id, name, public_key, last_seen from pilot.devices where uid = ? "
                 + "order by created, device_id";
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             q.setString(1, uid);
             List<DeviceRow> out = new ArrayList<>();
             try (ResultSet rows = q.executeQuery()) {
@@ -429,7 +423,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public boolean isApproved(String pcId, String deviceId) {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             return exists(c, "select exists (select 1 from pilot.device_approvals where pc_id = ? and device_id = ?)",
                     pcId, deviceId);
         } catch (SQLException e) {
@@ -552,7 +546,7 @@ public final class PostgresStore implements Store {
                 + "join pilot.devices d on d.device_id = r.device_id "
                 + "join pilot.pcs p on p.pc_id = r.pc_id and p.owner_uid = d.uid "
                 + "where r.id = ? and d.uid = ? and r." + JOIN_LIVE;
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             bind(q, requestId, uid);
             try (ResultSet rows = q.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
@@ -567,7 +561,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public Optional<String> ownerOf(String pcId) {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             List<String> owner = strings(c, "select owner_uid from pilot.pcs where pc_id = ? and owner_uid is not null",
                     pcId);
             return owner.isEmpty() ? Optional.empty() : Optional.of(owner.get(0));
@@ -582,7 +576,7 @@ public final class PostgresStore implements Store {
                 + "join pilot.devices d on d.device_id = a.device_id "
                 + "join pilot.pcs p on p.pc_id = a.pc_id and p.owner_uid = d.uid "
                 + "where a.pc_id = ? order by d.device_id";
-        try (Slot slot = slot(); Connection c = connect(); PreparedStatement q = c.prepareStatement(sql)) {
+        try (Connection c = pool.getConnection(); PreparedStatement q = c.prepareStatement(sql)) {
             q.setString(1, pcId);
             List<DeviceRow> out = new ArrayList<>();
             try (ResultSet rows = q.executeQuery()) {
@@ -607,7 +601,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public List<Map.Entry<String, byte[]>> sealedFor(String uid, String deviceId) {
-        try (Slot slot = slot(); Connection c = connect();
+        try (Connection c = pool.getConnection();
              PreparedStatement q = c.prepareStatement(
                      "select sp.pc_id, sp.blob from pilot.sealed_pairings sp "
                              + "join pilot.devices d on d.device_id = sp.device_id "
@@ -626,7 +620,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public boolean ackSealed(String uid, String deviceId, String pcId, byte[] stamp) {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             return exec(c, "delete from pilot.sealed_pairings sp using pilot.devices d "
                     + "where d.device_id = sp.device_id and d.uid = ? and sp.device_id = ? and sp.pc_id = ? "
                     + "and substring(sha256(sp.blob) from 1 for " + STAMP_BYTES + ") = ?",
@@ -638,7 +632,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public java.util.OptionalLong rekeyGeneration(String pcId) {
-        try (Slot slot = slot(); Connection c = connect();
+        try (Connection c = pool.getConnection();
              PreparedStatement q = c.prepareStatement(
                      "select rekey_gen from pilot.pcs where pc_id = ? and rekey_due")) {
             q.setString(1, pcId);
@@ -652,7 +646,7 @@ public final class PostgresStore implements Store {
 
     @Override
     public boolean clearRekeyDue(String pcId, long generation) {
-        try (Slot slot = slot(); Connection c = connect()) {
+        try (Connection c = pool.getConnection()) {
             return exec(c, "update pilot.pcs set rekey_due = false where pc_id = ? and rekey_due and rekey_gen = ?",
                     pcId, generation) > 0;
         } catch (SQLException e) {

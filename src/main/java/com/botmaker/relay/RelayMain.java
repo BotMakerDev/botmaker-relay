@@ -7,7 +7,6 @@ import com.botmaker.relay.push.FcmSender;
 import com.botmaker.relay.push.NoPush;
 import com.botmaker.relay.push.PushSender;
 import com.botmaker.relay.store.PostgresStore;
-import com.botmaker.relay.store.Store;
 import com.botmaker.relay.store.StoreException;
 
 import java.io.IOException;
@@ -39,7 +38,7 @@ public final class RelayMain {
             System.exit(2);
             return;
         }
-        Store store;
+        PostgresStore store;
         try {
             store = new PostgresStore(config.databaseUrl(), config.databaseUser(), password);
         } catch (StoreException e) {
@@ -71,6 +70,7 @@ public final class RelayMain {
             } catch (Exception e) {
                 System.err.println("Stop failed: " + e.getMessage());
             } finally {
+                store.close();                           // after the server: its last calls still need the database
                 stopped.countDown();
             }
         }, "relay-shutdown"));
